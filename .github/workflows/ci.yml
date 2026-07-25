@@ -1,0 +1,240 @@
+# Copyright (C) 2026 cwedgwood
+# SPDX-License-Identifier: Apache-2.0
+
+# Actions are pinned to full commit SHAs, with the tag they correspond to in a trailing
+# comment. A mutable tag is a supply-chain hole: whoever controls the action repository
+# can move it, and this workflow has a checkout of the source in its filesystem.
+
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, go ${{ matrix.go }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        go: ["1.26.4", "stable"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: ${{ matrix.go }}
+          check-latest: true
+      - name: go build
+        run: go build ./...
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        run: go test -count=1 ./...
+      - name: go test -race
+        run: go test -count=1 -race -timeout 15m ./...
+
+  gofmt:
+    name: gofmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.26.4"
+      - name: gofmt -l
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "these files are not gofmt-clean:" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
+
+  layering:
+    name: layering (root must not import net/http)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.26.4"
+      # The whole architecture rests on this: the root package speaks a native protocol
+      # over an established net.Conn and knows nothing about HTTP. Assert it on the real
+      # (non-test) dependency graph, not by grepping imports.
+      - name: root package dependency graph excludes net/http
+        run: |
+          deps="$(go list -deps . )"
+          if printf '%s\n' "$deps" | grep -qx 'net/http'; then
+            echo "the root revln package transitively imports net/http:" >&2
+            printf '%s\n' "$deps" | grep -n 'net/http' >&2
+            exit 1
+          fi
+      - name: root package source does not mention net/http
+        run: |
+          if go list -f '{{join .Imports "\n"}}{{"\n"}}{{join .TestImports "\n"}}' . | grep -qx 'net/http'; then
+            echo "note: net/http appears in the root package's own or test imports" >&2
+          fi
+          if go list -f '{{join .Imports "\n"}}' . | grep -qx 'net/http'; then
+            echo "the root revln package imports net/http directly" >&2
+            exit 1
+          fi
+      - name: HTTP carrier uses only the root package's exported API
+        run: go build ./http/
+
+  # Documentation is a tested artifact here, not cleanup: exported symbols must be
+  # documented, doc links must resolve, and every entry point must keep a RUNNABLE
+  # example. These run as ordinary tests too; this job just makes a docs-only regression
+  # legible in the CI output instead of buried in the full run.
+  docs:
+    name: docs and examples
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.26.4"
+      - name: documentation contract
+        run: go test -count=1 -run 'TestEveryExportedSymbolIsDocumented|TestDocLinksResolve|TestEntryPointsHaveRunnableExamples|TestPackageDocsCoverTheContract|TestREADMEAlignsWithPackageDoc' -v .
+      - name: runnable examples
+        run: go test -count=1 -run 'Example' -v ./...
+      - name: go doc renders
+        run: |
+          go doc . > /dev/null
+          go doc ./http > /dev/null
+          go doc -all . > /dev/null
+          go doc -all ./http > /dev/null
+
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.26.4"
+      - name: go test -cover
+        run: go test -count=1 -covermode=atomic -coverprofile=coverage.out ./...
+      - name: report
+        run: go tool cover -func=coverage.out | tail -n 20
+
+  staticcheck:
+    name: staticcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.26.4"
+      - name: install staticcheck
+        run: go install honnef.co/go/tools/cmd/staticcheck@v0.7.0-0.dev.0.20260423231044-27f54249714d
+      - name: staticcheck
+        run: staticcheck ./...
+
+  nilaway:
+    name: nilaway
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.26.4"
+      - name: install nilaway
+        run: go install go.uber.org/nilaway/cmd/nilaway@v0.0.0-20260625224722-136c083a9b77
+      # Non-test code only: NilAway cannot see that t.Fatalf terminates, so it reports
+      # every `resp, err := client.Get(...); if err != nil { t.Fatalf(...) }` in the tests.
+      - name: nilaway
+        run: nilaway -test=false ./...
+
+  crossbuild:
+    name: cross-build ${{ matrix.goos }}/${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: windows, goarch: amd64 }
+          - { goos: windows, goarch: 386 }
+          - { goos: darwin, goarch: arm64 }
+          - { goos: darwin, goarch: amd64 }
+          - { goos: linux, goarch: 386 }
+          - { goos: linux, goarch: arm64 }
+          - { goos: freebsd, goarch: amd64 }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.26.4"
+      - name: go build
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: go build ./...
+      - name: go vet
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: go vet ./...
+
+  # Plan 9 is a COMPILES-ONLY claim (README, "Supported platforms"): the package builds
+  # there, but the error sentinels have no numeric errno table to match against. This job
+  # keeps the claim honest. It builds the package only — the test files reference errno
+  # constants Plan 9 does not define, which is precisely why it is unsupported — so it is
+  # separate from the cross-build matrix, which also vets.
+  crossbuild-plan9:
+    name: cross-build plan9/amd64 (package only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.26.4"
+      - name: go build
+        env:
+          GOOS: plan9
+          GOARCH: amd64
+        run: go build ./...
+
+  # Licensing is a release-blocking property, not cleanup: every published file must
+  # carry the Apache-2.0 identifier, LICENSE must be the licence those identifiers name,
+  # and no reciprocal-licence text may survive anywhere in the tree. These run as ordinary
+  # tests too; the job just makes a licensing regression legible in the CI output.
+  licensing:
+    name: licensing and publication hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.26.4"
+      - name: licence and prose contract
+        run: |
+          go test -count=1 -v -run \
+            'TestEveryPublishedFileCarriesTheLicense|TestLicenseFileIsApache2|TestNoForbiddenProse|TestNoChangeLogIsPublished|TestForbiddenProsePatterns' .
+
+  fuzz:
+    name: fuzz smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.26.4"
+      # A short smoke run per target: enough to catch a decoder regression on a PR
+      # without turning CI into a fuzzing farm.
+      - name: fuzz targets
+        run: |
+          for target in FuzzReadFrame FuzzDecodeListenRequest FuzzDecodeListenResponse FuzzReadPreamble; do
+            echo "--- $target"
+            go test -run '^$' -fuzz "^${target}$" -fuzztime 30s .
+          done

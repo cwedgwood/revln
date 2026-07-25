@@ -1,0 +1,11 @@
+# Build and test output. The patterns are recursive on purpose: `go test -c` and
+# `go build -o` produce these in whichever package directory you ran them from, not only
+# at the repository root.
+*.exe
+*.test
+coverage.out
+coverage.html
+
+# Fuzzing artifacts. A crasher belongs in testdata/fuzz as a curated seed, added
+# deliberately; the cache is machine-local churn.
+/fuzz-cache/
