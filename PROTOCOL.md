@@ -132,8 +132,11 @@ protocol-violation error to the application.
 ```
 
 - `ttlSeconds` — requested session lifetime; `0` means "the box's default".
-- `flags` — bit 0 (`0x01`) = **Once**; all other bits **MUST** be zero on send and
-  **MUST** be ignored on receive.
+- `flags` — bit 0 (`0x01`) = **Once**. Bits 1–5 (`0x3E`, shifted right by one)
+  encode the consumer's offered receive window in MiB per connection. `0` means
+  no offer; `1`–`16` are valid offers; a box implementing credit negotiation
+  **MUST** reject `17`–`31` as a protocol violation before binding. Bits 6–7 are
+  reserved, **MUST** be zero on send and **MUST** be ignored on receive.
 - `network` — a `net.Listen`-style network name, ≤ 32 bytes, valid UTF-8, **MUST NOT**
   be empty.
 - `address` — a `net.Listen`-style address, ≤ 256 bytes, valid UTF-8. A zero port
@@ -147,7 +150,7 @@ is a protocol violation.
 ### 4.2 ListenResponse (`0x09`)
 
 ```
-| code:1 | messageLen:2 (BE) | message | networkLen:2 (BE) | network | addressLen:2 (BE) | address |
+| code:1 | messageLen:2 (BE) | message | networkLen:2 (BE) | network | addressLen:2 (BE) | address | [receiveWindowMiB:1] |
 ```
 
 | code | meaning |
@@ -172,8 +175,14 @@ is a protocol violation.
   **MUST NOT** substitute what it requested for a missing or malformed value. For a
   network whose address syntax it models, it **MUST** reject a malformed address rather
   than publish a listener whose reported endpoint is unusable.
+- On `code == 0`, a box implementing credit negotiation **MUST** append exactly
+  one byte if the request contained a valid nonzero offer. This byte acknowledges
+  the consumer's offer and advertises the box's own receive window in MiB per
+  connection, independently chosen in `1`–`16`. The box **MUST NOT** append the
+  byte if the consumer did not offer a window. A consumer **MUST** reject an
+  unsolicited byte, a value outside `1`–`16`, or more than one trailing byte.
 - On `code != 0`, the box **MUST** end the session; the consumer **MUST NOT** send
-  further frames.
+  further frames. No trailing bytes are allowed in a refusal.
 
 The box **MUST** send exactly one ListenResponse, as its first frame.
 
@@ -217,16 +226,21 @@ Rules:
 ### 5.1 Flow control
 
 Each direction of each `connID` has an independent credit window. The initial window is
-`1048576` bytes (1 MiB, `maxConnBuf`) and is **implicit** — no `WindowUpdate` is needed
-to open it.
+**implicit** — no `WindowUpdate` is needed to open it. An offer acknowledged by the box
+sets the initial credit and credit limit in each direction to the **receiver's**
+advertised value times `1048576` bytes. The two values need not match and apply separately
+to every connection for the life of the session. If the response has no acknowledgement,
+both directions **MUST** use `1048576` bytes (1 MiB), even if the request included an
+offer. An earlier v3 box ignores the offer bits and returns no acknowledgement; an
+earlier v3 consumer sends no offer and receives an unextended response.
 
-- A sender **MUST NOT** have more than its remaining credit of unacknowledged `Data`
-  payload in flight.
+- A sender **MUST NOT** send a `Data` payload larger than its remaining credit, and
+  **MUST** deduct the payload length from that credit.
 - A receiver sends `WindowUpdate` with the number of bytes it has freed. A sender
-  **MUST** clamp a received credit to `maxConnBuf` before applying it and **MUST** clamp
-  the running total to `maxConnBuf`.
+  **MUST** clamp a received credit to the peer's receive window before applying it
+  and **MUST** clamp the running total to that same limit.
 - A `WindowUpdate` with credit `0` **MUST NOT** be sent.
-- A receiver **MUST** enforce a hard cap of `2 * maxConnBuf` **retained** bytes per
+- A receiver **MUST** enforce a hard cap of twice its receive window in **retained** bytes per
   `connID` (one window of slack for in-flight credit races) and **MUST** `Reset` the
   connection rather than retain beyond it. "Retained" counts every received byte the
   receiver still holds, including bytes it has taken out of its queue for a write that
@@ -279,10 +293,12 @@ v3 is deliberately **strict and closed**:
 - All type values other than `0x01`–`0x0D` are **reserved**. `0x0E`–`0x7F` are reserved
   for future core revisions; `0x80`–`0xFF` are reserved and **MUST NOT** be used for
   private experiments on a session that claims version 3.
-- Undefined bits in `flags` are reserved, **MUST** be sent as zero, and **MUST** be
-  ignored on receipt. This is the one forward-compatible slot in v3.
-- A new frame type, a new field, or changed semantics requires a new `version` in the
-  preamble.
+- The undefined bits in `ListenRequest.flags` are reserved, **MUST** be sent as zero,
+  and **MUST** be ignored on receipt. This is the one forward-compatible offer slot in
+  v3. Credit negotiation uses formerly reserved request bits and extends the response
+  only when the request indicates that the consumer understands the extension.
+- An incompatible change to frame types, fields or semantics requires a new `version`
+  in the preamble.
 
 ## 8. Bounds summary
 
@@ -291,7 +307,8 @@ An implementation **MUST** enforce all of these before allocating:
 | bound | value |
 |-------|-------|
 | frame payload (`maxFrame`) | 1 MiB |
-| per-connection receive window (`maxConnBuf`) | 1 MiB (hard cap on retained bytes: 2 MiB) |
+| per-connection receive window, per direction | 1–16 MiB if negotiated, otherwise 1 MiB |
+| retained inbound bytes per connection, per receiver | twice the applicable receive window (2–32 MiB) |
 | per-connection send queue, including bytes in a carrier write | 1 MiB |
 | Reset / ListenerClosed reason | 256 bytes |
 | Accept address, ListenRequest/Response address | 256 bytes |

@@ -5,6 +5,7 @@ package revln
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"errors"
 	"io"
@@ -14,6 +15,30 @@ import (
 	"testing"
 	"time"
 )
+
+// stalledSocketRelay uses an unread, unbuffered socket, so no undelivered data can
+// disappear into kernel buffers and cause the box to acknowledge it.
+func stalledSocketRelay(t *testing.T, linger time.Duration) (*relay, net.Conn) {
+	t.Helper()
+	gate := &gatedListener{conns: make(chan net.Conn, 1), closed: make(chan struct{})}
+	r := startRelay(t, relayOpts{
+		Server: Server{Listen: func(context.Context, string, string) (net.Listener, error) {
+			return gate, nil
+		}},
+		Listen: ListenOptions{CloseLinger: linger},
+	})
+	app, socket := net.Pipe()
+	t.Cleanup(func() { app.Close(); socket.Close() })
+	gate.conns <- socket
+	c, err := r.L.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write([]byte("undelivered")); err != nil {
+		t.Fatal(err)
+	}
+	return r, c
+}
 
 // TestCloseWaitsForDelivery is the core guarantee: Write; Close; <immediate listener
 // teardown> must NOT lose the last write. With the delivery-ACK flush, Close blocks
@@ -160,15 +185,7 @@ func TestPeerResetReapsBoxWriter(t *testing.T) {
 // TestDoubleCloseIsCheap: a second Close (idiomatic explicit Close + deferred Close)
 // must be idempotent and NOT re-linger another full CloseLinger on the sad path.
 func TestDoubleCloseIsCheap(t *testing.T) {
-	r := startRelay(t, relayOpts{Listen: ListenOptions{CloseLinger: 300 * time.Millisecond}})
-	l := r.L
-	defer l.Close()
-
-	c, br := r.accept1(t)
-	defer br.Close() // br never reads → first Close times out
-
-	go func() { _, _ = c.Write(make([]byte, 4<<20)) }()
-	time.Sleep(100 * time.Millisecond)
+	_, c := stalledSocketRelay(t, 300*time.Millisecond)
 
 	if err := c.Close(); !errors.Is(err, ErrFlushTimeout) {
 		t.Fatalf("first Close = %v, want ErrFlushTimeout", err)
@@ -206,23 +223,11 @@ func TestClosePromptModeDoesNotBlock(t *testing.T) {
 	}
 }
 
-// TestCloseFlushTimeout: when the box cannot deliver (its loopback peer never reads and
-// the buffers saturate, so the box writer blocks and never ACKs), Close must NOT hang —
+// TestCloseFlushTimeout: when the box cannot deliver (the socket never reads, so
+// the box writer blocks and never ACKs), Close must NOT hang —
 // it returns ErrFlushTimeout within the bounded CloseLinger and closes anyway.
 func TestCloseFlushTimeout(t *testing.T) {
-	r := startRelay(t, relayOpts{Listen: ListenOptions{CloseLinger: 300 * time.Millisecond}})
-	l := r.L
-	defer l.Close()
-
-	c, br := r.accept1(t)
-	defer br.Close() // br deliberately never reads → box send buffer + box.buf saturate
-
-	// Push enough that box.buf (1 MiB) plus the socket send buffer cannot absorb it, so
-	// the box writer blocks in Write and never reaches the drained→ACK branch. Do it in
-	// a goroutine: this Write will itself block on backpressure and only unblock at
-	// teardown.
-	go func() { _, _ = c.Write(make([]byte, 4<<20)) }()
-	time.Sleep(100 * time.Millisecond) // let the pipe fill
+	r, c := stalledSocketRelay(t, 300*time.Millisecond)
 
 	start := time.Now()
 	err := c.Close()

@@ -57,8 +57,8 @@ func TestBackpressureBoundsMemory(t *testing.T) {
 	rc.mu.Lock()
 	buffered := len(rc.buf)
 	rc.mu.Unlock()
-	if buffered > maxConnBuf*2 {
-		t.Fatalf("relay buffered %d bytes, hard cap is %d", buffered, maxConnBuf*2)
+	if hardCap := 2 * DefaultReceiveWindowMiB * mib; buffered > hardCap {
+		t.Fatalf("relay buffered %d bytes, hard cap is %d", buffered, hardCap)
 	}
 	t.Logf("kernel accepted %d bytes; relay retained %d bytes", n, buffered)
 

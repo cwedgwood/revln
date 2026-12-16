@@ -260,8 +260,9 @@ Per session, the worst case is bounded and computable:
 | resource | bound |
 |----------|-------|
 | one frame in flight | 1 MiB (`maxFrame`) |
-| receive window, per connection | 1 MiB; retained bytes hard-capped at 2 MiB |
-| send queue, per connection | 1 MiB, counting bytes inside a carrier write |
+| receive window, per connection | 8 MiB by default if negotiated, configurable from 1–16 MiB; 1 MiB if not negotiated |
+| retained inbound bytes, per connection | twice the local receive window |
+| consumer send queue, per connection | 1 MiB, counting bytes inside a carrier write |
 | concurrent connections | `Server.MaxConns` (default 256) |
 | unaccepted backlog, consumer side | `ListenOptions.Backlog` (default 128) |
 | queued control frames, per session | 1024, then the session fails |
@@ -270,9 +271,15 @@ Both caps count every byte still held, including bytes handed to a socket or car
 write that has not returned — so a peer that stops reading cannot make a blocked write
 hide retained data and admit another window behind it.
 
-So a default-configured box session is bounded by roughly `256 × 3 MiB` of connection
-buffers plus per-connection overhead. Lower `MaxConns` if that is too much; a negative
-value means unlimited and must be set deliberately.
+Set `Server.ReceiveWindowMiB` or `ListenOptions.ReceiveWindowMiB` to change how much each
+endpoint lets the other send before waiting for credit. The values can differ. If either
+peer does not support credit negotiation, both directions use 1 MiB without changing the
+v3 preamble.
+
+A default-configured box session can retain up to `256 × 16 MiB` of inbound data with
+negotiated credit, or `256 × 2 MiB` without it. These are byte-accounting limits, not
+preallocations or heap size limits. Lower `ReceiveWindowMiB` or `MaxConns` if that is
+too much; a negative `MaxConns` means unlimited and must be set deliberately.
 
 ### Other differences
 
