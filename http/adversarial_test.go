@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -235,6 +237,8 @@ func TestUpgradeKeepsBufferedPostUpgradeBytes(t *testing.T) {
 	client, box := net.Pipe()
 	defer client.Close()
 	release := make(chan struct{})
+	releaseBox := sync.OnceFunc(func() { close(release) })
+	defer releaseBox() // never leave the fake box parked, even on a failed assertion
 	boxDone := make(chan error, 1)
 	go func() {
 		boxDone <- func() error {
@@ -263,11 +267,11 @@ func TestUpgradeKeepsBufferedPostUpgradeBytes(t *testing.T) {
 			if _, err := io.ReadFull(br, hdr); err != nil {
 				return err
 			}
-			n := int(hdr[5])<<24 | int(hdr[6])<<16 | int(hdr[7])<<8 | int(hdr[8])
+			n := binary.BigEndian.Uint32(hdr[5:9])
 			if hdr[0] != 0x08 || n > 1<<20 {
 				return fmt.Errorf("unexpected ListenRequest frame header %x", hdr)
 			}
-			if _, err := io.ReadFull(br, make([]byte, n)); err != nil {
+			if _, err := io.ReadFull(br, make([]byte, int(n))); err != nil {
 				return err
 			}
 			// ListenResponse: OK, 8 MiB window, no message, bound "tcp" "127.0.0.1:4242".
@@ -292,7 +296,7 @@ func TestUpgradeKeepsBufferedPostUpgradeBytes(t *testing.T) {
 	if got := l.Addr().String(); got != "127.0.0.1:4242" {
 		t.Fatalf("bound address %q, want the box's 127.0.0.1:4242", got)
 	}
-	close(release)
+	releaseBox()
 	l.Close()
 	if err := <-boxDone; err != nil {
 		t.Fatalf("hand-rolled box: %v", err)
