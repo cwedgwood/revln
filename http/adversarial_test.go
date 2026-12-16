@@ -229,23 +229,18 @@ func TestRejectedUpgradeBodyIsNotDrainedPastDiagnosticLimit(t *testing.T) {
 // TestUpgradeKeepsBufferedPostUpgradeBytes: the header bound must not cost us bytes that
 // arrive with the 101. They are buffered in the same reader and have to reach the native
 // handshake intact. A hand-rolled box sends its revln preamble in the same write as the
-// 101, so it is certainly buffered by the time the 101 has been parsed.
+// 101 over net.Pipe, which delivers a whole write to a large enough read, so the preamble
+// is certainly buffered by the time the 101 has been parsed.
 func TestUpgradeKeepsBufferedPostUpgradeBytes(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
+	client, box := net.Pipe()
+	defer client.Close()
+	release := make(chan struct{})
 	boxDone := make(chan error, 1)
 	go func() {
 		boxDone <- func() error {
-			c, err := ln.Accept()
-			if err != nil {
-				return err
-			}
-			defer c.Close()
-			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-			br := bufio.NewReader(c)
+			defer box.Close()
+			_ = box.SetDeadline(time.Now().Add(5 * time.Second))
+			br := bufio.NewReader(box)
 			for {
 				line, err := br.ReadString('\n')
 				if err != nil {
@@ -255,7 +250,7 @@ func TestUpgradeKeepsBufferedPostUpgradeBytes(t *testing.T) {
 					break
 				}
 			}
-			if _, err := io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\n"+
+			if _, err := io.WriteString(box, "HTTP/1.1 101 Switching Protocols\r\n"+
 				"Upgrade: "+revhttp.UpgradeProtocol+"\r\nConnection: Upgrade\r\n\r\n"+
 				"REVLN\x00\x00\x04"); err != nil {
 				return err
@@ -268,25 +263,36 @@ func TestUpgradeKeepsBufferedPostUpgradeBytes(t *testing.T) {
 			if _, err := io.ReadFull(br, hdr); err != nil {
 				return err
 			}
-			if _, err := io.ReadFull(br, make([]byte, int(hdr[5])<<24|int(hdr[6])<<16|int(hdr[7])<<8|int(hdr[8]))); err != nil {
+			n := int(hdr[5])<<24 | int(hdr[6])<<16 | int(hdr[7])<<8 | int(hdr[8])
+			if hdr[0] != 0x08 || n > 1<<20 {
+				return fmt.Errorf("unexpected ListenRequest frame header %x", hdr)
+			}
+			if _, err := io.ReadFull(br, make([]byte, n)); err != nil {
 				return err
 			}
 			// ListenResponse: OK, 8 MiB window, no message, bound "tcp" "127.0.0.1:4242".
 			payload := append([]byte{0, 8, 0, 0, 0, 3, 't', 'c', 'p', 0, 14}, "127.0.0.1:4242"...)
 			frame := append([]byte{0x09, 0, 0, 0, 0, 0, 0, 0, byte(len(payload))}, payload...)
-			_, err = c.Write(frame)
-			return err // closing the carrier now ends the session
+			if _, err := box.Write(frame); err != nil {
+				return err
+			}
+			<-release // then closing the carrier ends the session
+			return nil
 		}()
 	}()
 
-	l, err := revhttp.Listen(t.Context(), "http://"+ln.Addr().String()+revhttp.DefaultPath, "tcp", "127.0.0.1:0",
-		revhttp.ListenOptions{Session: revln.ListenOptions{CloseLinger: -1}})
+	l, err := revhttp.Listen(t.Context(), "http://box.invalid"+revhttp.DefaultPath, "tcp", "127.0.0.1:0",
+		revhttp.ListenOptions{
+			DialContext: func(context.Context, string, string) (net.Conn, error) { return client, nil },
+			Session:     revln.ListenOptions{CloseLinger: -1},
+		})
 	if err != nil {
 		t.Fatalf("Listen with the box preamble buffered behind the 101: %v", err)
 	}
 	if got := l.Addr().String(); got != "127.0.0.1:4242" {
 		t.Fatalf("bound address %q, want the box's 127.0.0.1:4242", got)
 	}
+	close(release)
 	l.Close()
 	if err := <-boxDone; err != nil {
 		t.Fatalf("hand-rolled box: %v", err)
