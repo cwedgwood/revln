@@ -13,6 +13,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -328,7 +329,7 @@ func TestConcurrentWriteClose(t *testing.T) {
 // TestControlFrameCodecRoundTrip: the control payloads survive a round trip, including
 // an empty address (a request the policy will interpret) and a long-but-legal message.
 func TestControlFrameCodecRoundTrip(t *testing.T) {
-	rq := &listenRequest{Network: "tcp6", Address: "[::1]:8080", TTLSeconds: 4242, Once: true}
+	rq := &listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp6", Address: "[::1]:8080", TTLSeconds: 4242, Once: true}
 	got, err := decodeListenRequest(rq.encode())
 	if err != nil {
 		t.Fatalf("decodeListenRequest: %v", err)
@@ -355,10 +356,13 @@ func TestControlFrameCodecRejectsMalformed(t *testing.T) {
 	if _, err := decodeListenRequest([]byte{0, 0, 0, 0}); err == nil {
 		t.Fatal("truncated ListenRequest accepted")
 	}
-	over := append([]byte{0, 0, 0, 0, 0}, 0, byte(maxNetworkLen+1))
-	over = append(over, bytes.Repeat([]byte("t"), maxNetworkLen+1)...)
-	if _, err := decodeListenRequest(over); err == nil {
-		t.Fatal("oversized network accepted")
+	over := (&listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: strings.Repeat("t", maxNetworkLen+1), Address: "127.0.0.1:0"}).encode()
+	if _, err := decodeListenRequest(over); err == nil || !strings.Contains(err.Error(), "exceeds max") {
+		t.Fatalf("oversized network: %v, want a length-bound rejection", err)
+	}
+	over = (&listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: strings.Repeat("1", maxAddrLen+1)}).encode()
+	if _, err := decodeListenRequest(over); err == nil || !strings.Contains(err.Error(), "exceeds max") {
+		t.Fatalf("oversized address: %v, want a length-bound rejection", err)
 	}
 	if _, err := decodeListenRequest(append(rqBytes(), 'x')); err == nil {
 		t.Fatal("trailing bytes accepted")
@@ -366,16 +370,16 @@ func TestControlFrameCodecRejectsMalformed(t *testing.T) {
 	if _, err := decodeListenResponse(nil); err == nil {
 		t.Fatal("empty ListenResponse accepted")
 	}
-	if _, err := decodeListenResponse([]byte{0, 0}); err == nil {
+	if _, err := decodeListenResponse([]byte{byte(CodeOK), DefaultReceiveWindowMiB, 0}); err == nil {
 		t.Fatal("truncated ListenResponse accepted")
 	}
 }
 
 func rqBytes() []byte {
-	return (&listenRequest{Network: "tcp", Address: "127.0.0.1:0"}).encode()
+	return (&listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:0"}).encode()
 }
 
-// TestCheckFrameRules pins the v3 structural contract: control frames only on connID 0,
+// TestCheckFrameRules pins the v4 structural contract: control frames only on connID 0,
 // data frames never on connID 0, Reset MAY carry a bounded reason while Fin/Ack/
 // StopSending/CloseListener MUST NOT, and every unknown type is a violation.
 func TestCheckFrameRules(t *testing.T) {
@@ -487,18 +491,27 @@ func TestBacklogFullRefusesNewConns(t *testing.T) {
 	}
 	r.waitConnCount(t, backlog, 3*time.Second)
 
-	// The next peers must be refused: their connection is closed/reset by the box.
-	refused := 0
-	for range 4 {
-		c := r.dial(t)
-		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
-		if _, err := c.Read(make([]byte, 1)); err != nil {
-			refused++
-		}
-		c.Close()
+	// Every further peer must be refused: the box resets its connection. A reset can arrive
+	// before a non-blocking connect reports completion, so a dial that fails with a reset is
+	// a refusal too. Our own read deadline expiring is NOT a refusal: the box left the
+	// connection open.
+	isReset := func(err error) bool {
+		return slices.ContainsFunc(errnoReset, func(e error) bool { return errors.Is(err, e) })
 	}
-	if refused == 0 {
-		t.Fatal("no connection was refused once the backlog was full")
+	for i := range 4 {
+		c, err := net.DialTimeout(r.L.Addr().Network(), r.Addr(), 3*time.Second)
+		if err != nil {
+			if isReset(err) {
+				continue
+			}
+			t.Fatalf("overflow peer %d: dial box %s: %v", i, r.Addr(), err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		n, err := c.Read(make([]byte, 1))
+		c.Close()
+		if n != 0 || !(errors.Is(err, io.EOF) || isReset(err)) {
+			t.Fatalf("overflow peer %d: Read = (%d, %v), want a reset or EOF from the box", i, n, err)
+		}
 	}
 	// The listener never grew past the backlog.
 	if got := r.connCount(); got > backlog {
@@ -529,13 +542,13 @@ func TestBoxAbortsFlowControlViolation(t *testing.T) {
 	if err := writePreamble(consumer); err != nil {
 		t.Fatalf("writePreamble: %v", err)
 	}
-	cw := newChanWriter(consumer)
-	rq := &listenRequest{Network: "tcp", Address: "127.0.0.1:0"}
-	if err := cw.writeFrame(frameListenRequest, controlConnID, rq.encode()); err != nil {
-		t.Fatalf("send request: %v", err)
-	}
 	if err := readPreamble(consumer); err != nil {
 		t.Fatalf("readPreamble: %v", err)
+	}
+	cw := newChanWriter(consumer)
+	rq := &listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:0"}
+	if err := cw.writeFrame(frameListenRequest, controlConnID, rq.encode()); err != nil {
+		t.Fatalf("send request: %v", err)
 	}
 	typ, _, payload, err := readFrame(consumer)
 	if err != nil || typ != frameListenResponse {
@@ -577,8 +590,9 @@ func TestBoxAbortsFlowControlViolation(t *testing.T) {
 	}
 	_ = consumer.SetReadDeadline(time.Time{})
 
-	// Blast far past the 1 MiB window (and past the 2 MiB hard cap) without ever waiting
-	// for a WindowUpdate. Reading the box's replies concurrently keeps the carrier moving.
+	// Blast far past the box's receive window (and its twice-the-window hard cap) without
+	// ever waiting for a WindowUpdate. Reading the box's replies concurrently keeps the
+	// carrier moving.
 	sawReset := make(chan struct{})
 	go func() {
 		for {

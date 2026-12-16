@@ -155,12 +155,12 @@ func TestNonUpgradeRequestRejected(t *testing.T) {
 		wantStatus int
 	}{
 		{"plain GET", "GET", nil, nil, http.StatusUpgradeRequired},
-		{"missing Connection token", "GET", nil, http.Header{"Upgrade": {"revln/3"}}, http.StatusUpgradeRequired},
+		{"missing Connection token", "GET", nil, http.Header{"Upgrade": {"revln/4"}}, http.StatusUpgradeRequired},
 		{"missing Upgrade token", "GET", nil, http.Header{"Connection": {"Upgrade"}}, http.StatusUpgradeRequired},
 		{"wrong protocol token", "GET", nil, http.Header{"Connection": {"Upgrade"}, "Upgrade": {"websocket"}}, http.StatusUpgradeRequired},
-		{"stale version token", "GET", nil, http.Header{"Connection": {"Upgrade"}, "Upgrade": {"revln/2"}}, http.StatusUpgradeRequired},
-		{"wrong method", "POST", strings.NewReader(""), http.Header{"Connection": {"Upgrade"}, "Upgrade": {"revln/3"}}, http.StatusMethodNotAllowed},
-		{"request with a body", "GET", strings.NewReader("body"), http.Header{"Connection": {"Upgrade"}, "Upgrade": {"revln/3"}}, http.StatusBadRequest},
+		{"stale version token", "GET", nil, http.Header{"Connection": {"Upgrade"}, "Upgrade": {"revln/3"}}, http.StatusUpgradeRequired},
+		{"wrong method", "POST", strings.NewReader(""), http.Header{"Connection": {"Upgrade"}, "Upgrade": {"revln/4"}}, http.StatusMethodNotAllowed},
+		{"request with a body", "GET", strings.NewReader("body"), http.Header{"Connection": {"Upgrade"}, "Upgrade": {"revln/4"}}, http.StatusBadRequest},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -182,10 +182,29 @@ func TestNonUpgradeRequestRejected(t *testing.T) {
 			if resp.StatusCode != tc.wantStatus {
 				t.Fatalf("status %d, want %d", resp.StatusCode, tc.wantStatus)
 			}
-			if tc.wantStatus == http.StatusUpgradeRequired && resp.Header.Get("Upgrade") == "" {
-				t.Fatal("426 response must advertise the Upgrade token it does speak")
+			if tc.wantStatus == http.StatusUpgradeRequired && resp.Header.Get("Upgrade") != revhttp.UpgradeProtocol {
+				t.Fatalf("426 advertises Upgrade %q, want the token it speaks, %q", resp.Header.Get("Upgrade"), revhttp.UpgradeProtocol)
 			}
 		})
+	}
+}
+
+// TestClientAgainstV3Endpoint: a v4 consumer meeting a v3 box handler gets an
+// *UpgradeError whose 426 status and message name the version the endpoint speaks.
+func TestClientAgainstV3Endpoint(t *testing.T) {
+	v3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Upgrade", "revln/3")
+		w.Header().Set("Connection", "Upgrade")
+		http.Error(w, "unsupported upgrade protocol: this endpoint speaks revln/3", http.StatusUpgradeRequired)
+	}))
+	defer v3.Close()
+	_, err := revhttp.Listen(t.Context(), v3.URL+revhttp.DefaultPath, "tcp", "127.0.0.1:0", revhttp.ListenOptions{})
+	ue, ok := errors.AsType[*revhttp.UpgradeError](err)
+	if !ok || ue.StatusCode != http.StatusUpgradeRequired {
+		t.Fatalf("Listen against a v3 endpoint = %v, want a 426 *UpgradeError", err)
+	}
+	if !strings.Contains(err.Error(), "revln/3") {
+		t.Fatalf("error %q does not name the endpoint's version", err)
 	}
 }
 
@@ -611,7 +630,7 @@ func TestMalformed101Rejected(t *testing.T) {
 	}{
 		{"missing Upgrade", "", "Upgrade"},
 		{"wrong protocol", "websocket", "Upgrade"},
-		{"missing Connection", "revln/3", ""},
+		{"missing Connection", "revln/4", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

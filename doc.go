@@ -211,7 +211,7 @@
 //
 // # Wire protocol
 //
-// See PROTOCOL.md for the normative v3 specification: the self-identifying preamble, the
+// See PROTOCOL.md for the normative v4 specification: the self-identifying preamble, the
 // reserved control connection, the listen request/response, the frame mux, flow control,
 // and the extension policy. You do not need any of it to use this package.
 //

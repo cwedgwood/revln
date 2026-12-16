@@ -69,9 +69,9 @@ type ListenOptions struct {
 	// negative.
 	DrainTimeout time.Duration
 
-	// ReceiveWindowMiB is the per-connection receive credit offered to the box.
+	// ReceiveWindowMiB is the per-connection receive window this consumer advertises:
+	// how much each accepted connection lets the box send before waiting for credit.
 	// 0 selects DefaultReceiveWindowMiB; explicit values must be in 1..16.
-	// Sessions without window negotiation use 1 MiB regardless of this setting.
 	ReceiveWindowMiB int
 }
 
@@ -282,7 +282,7 @@ func Listen(ctx context.Context, carrier net.Conn, network, address string, opts
 		network:     rs.Network,
 		address:     rs.Address,
 		addr:        rs.addr,
-		windows:     sessionWindows(cmp.Or(opts.ReceiveWindowMiB, DefaultReceiveWindowMiB), rs.ReceiveWindowMiB),
+		windows:     sessionWindows(receiveWindowMiB(opts.ReceiveWindowMiB), rs.ReceiveWindowMiB),
 		conns:       map[uint32]*conn{},
 		accepted:    map[uint32]*conn{},
 		backlogMax:  opts.backlog(),
@@ -295,26 +295,30 @@ func Listen(ctx context.Context, carrier net.Conn, network, address string, opts
 	return l, nil
 }
 
-// clientHandshake runs the native exchange: send preamble + ListenRequest, read the
-// peer's preamble + ListenResponse. It returns the successful response (which carries
-// the ACTUAL bound network/address, already validated and resolved) or a typed error.
+// clientHandshake runs the native exchange in lockstep: send our preamble, read and
+// validate the box's, then send the ListenRequest and read the ListenResponse. It returns
+// the successful response (which carries the ACTUAL bound network/address, already
+// validated and resolved) or a typed error.
+//
+// The request waits for the box preamble (PROTOCOL.md §2), so a box of another version
+// is identified before it is sent anything it cannot parse, and no step ever needs to
+// read and write at once: the exchange works over a carrier with no buffering.
 func clientHandshake(br *bufio.Reader, w net.Conn, network, address string, opts ListenOptions) (*listenResponse, error) {
 	if err := writePreamble(w); err != nil {
 		return nil, fmt.Errorf("revln: send preamble: %w", err)
 	}
+	if err := readPreamble(br); err != nil {
+		return nil, fmt.Errorf("revln: read peer preamble: %w", err)
+	}
 	rq := &listenRequest{
 		Network: network, Address: address, Once: opts.Once,
-		ReceiveWindowMiB: cmp.Or(opts.ReceiveWindowMiB, DefaultReceiveWindowMiB),
+		ReceiveWindowMiB: receiveWindowMiB(opts.ReceiveWindowMiB),
 	}
 	if secs := int64(opts.TTL / time.Second); secs > 0 {
 		rq.TTLSeconds = uint32(min(secs, int64(^uint32(0))))
 	}
-	cw := newChanWriter(w)
-	if err := cw.writeFrame(frameListenRequest, controlConnID, rq.encode()); err != nil {
+	if err := newChanWriter(w).writeFrame(frameListenRequest, controlConnID, rq.encode()); err != nil {
 		return nil, fmt.Errorf("revln: send listen request: %w", err)
-	}
-	if err := readPreamble(br); err != nil {
-		return nil, fmt.Errorf("revln: read peer preamble: %w", err)
 	}
 	typ, id, payload, err := readFrame(br)
 	if err != nil {

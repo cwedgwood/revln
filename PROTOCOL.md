@@ -3,7 +3,7 @@ Copyright (C) 2026 cwedgwood
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# revln native wire protocol — version 3 (normative)
+# revln native wire protocol — version 4 (normative)
 
 This document specifies the **native** revln protocol. It is self-identifying and
 versioned **independently of any carrier**: nothing here depends on HTTP, and an
@@ -48,20 +48,27 @@ frame:
 ```
 preamble = | magic:6 | version:2 (big-endian) |
 magic    = "REVLN\x00"            (0x52 0x45 0x56 0x4C 0x4E 0x00)
-version  = 3
+version  = 4
 ```
 
-- The consumer **MUST** send its preamble first and **MAY** pipeline the ListenRequest
-  frame immediately after it, without waiting.
-- The box **MUST** read and validate the consumer's preamble before sending its own.
+- The consumer **MUST** send its preamble first.
+- The box **MUST** read and validate the consumer's preamble before sending its own, and
+  **MUST** then send its own without waiting for anything further.
+- The consumer **MUST NOT** send the ListenRequest until it has read and validated the
+  box's preamble. A box of another version is thereby identified before it is sent
+  anything it cannot parse, and because each step waits only for the one before it,
+  the exchange needs no buffering in the carrier.
 - A peer whose first 6 bytes are not `magic` **MUST** be rejected as "not revln"; the
   receiver **MUST NOT** attempt to parse further bytes as frames.
-- A `version` other than 3 **MUST** cause the handshake to fail. The box **SHOULD**
+- A `version` other than 4 **MUST** cause the handshake to fail. The box **SHOULD**
   still send its own preamble (so the consumer can learn the box's version) and
-  **SHOULD** then close.
+  **SHOULD** then close, after discarding further input without parsing it until the
+  consumer closes the carrier or a bound is reached. Closing earlier can cut off a
+  consumer that is still writing its request and has not yet read the preamble.
 
-There is no in-band version negotiation. A future incompatible version is negotiated by
-this field, not by adding frame types (see §7).
+There is no in-band version negotiation and no fallback: peers of different versions
+refuse each other here, before any frame is parsed. A future incompatible version is
+signalled by this field, not by adding frame types (see §7).
 
 ## 3. Frames
 
@@ -128,15 +135,15 @@ protocol-violation error to the application.
 ### 4.1 ListenRequest (`0x08`)
 
 ```
-| ttlSeconds:4 (BE) | flags:1 | networkLen:2 (BE) | network | addressLen:2 (BE) | address |
+| ttlSeconds:4 (BE) | flags:1 | receiveWindowMiB:1 | networkLen:2 (BE) | network | addressLen:2 (BE) | address |
 ```
 
 - `ttlSeconds` — requested session lifetime; `0` means "the box's default".
-- `flags` — bit 0 (`0x01`) = **Once**. Bits 1–5 (`0x3E`, shifted right by one)
-  encode the consumer's offered receive window in MiB per connection. `0` means
-  no offer; `1`–`16` are valid offers; a box implementing credit negotiation
-  **MUST** reject `17`–`31` as a protocol violation before binding. Bits 6–7 are
-  reserved, **MUST** be zero on send and **MUST** be ignored on receive.
+- `flags` — bit 0 (`0x01`) = **Once**. Bits 1–7 are reserved, **MUST** be zero on send
+  and **MUST** be ignored on receive.
+- `receiveWindowMiB` — the consumer's receive window per connection, in MiB (§5.1).
+  It **MUST** be in `1`–`16`; the box **MUST** reject any other value as a protocol
+  violation before binding.
 - `network` — a `net.Listen`-style network name, ≤ 32 bytes, valid UTF-8, **MUST NOT**
   be empty.
 - `address` — a `net.Listen`-style address, ≤ 256 bytes, valid UTF-8. A zero port
@@ -150,7 +157,7 @@ is a protocol violation.
 ### 4.2 ListenResponse (`0x09`)
 
 ```
-| code:1 | messageLen:2 (BE) | message | networkLen:2 (BE) | network | addressLen:2 (BE) | address | [receiveWindowMiB:1] |
+| code:1 | receiveWindowMiB:1 | messageLen:2 (BE) | message | networkLen:2 (BE) | network | addressLen:2 (BE) | address |
 ```
 
 | code | meaning |
@@ -175,14 +182,14 @@ is a protocol violation.
   **MUST NOT** substitute what it requested for a missing or malformed value. For a
   network whose address syntax it models, it **MUST** reject a malformed address rather
   than publish a listener whose reported endpoint is unusable.
-- On `code == 0`, a box implementing credit negotiation **MUST** append exactly
-  one byte if the request contained a valid nonzero offer. This byte acknowledges
-  the consumer's offer and advertises the box's own receive window in MiB per
-  connection, independently chosen in `1`–`16`. The box **MUST NOT** append the
-  byte if the consumer did not offer a window. A consumer **MUST** reject an
-  unsolicited byte, a value outside `1`–`16`, or more than one trailing byte.
+- `receiveWindowMiB` — on `code == 0`, the box's receive window per connection, in MiB
+  (§5.1), chosen independently of the consumer's and **MUST** be in `1`–`16`. On
+  `code != 0` it **MUST** be `0`. A consumer **MUST** reject any other value as a
+  protocol violation.
 - On `code != 0`, the box **MUST** end the session; the consumer **MUST NOT** send
-  further frames. No trailing bytes are allowed in a refusal.
+  further frames.
+
+The payload **MUST NOT** contain trailing bytes.
 
 The box **MUST** send exactly one ListenResponse, as its first frame.
 
@@ -226,13 +233,14 @@ Rules:
 ### 5.1 Flow control
 
 Each direction of each `connID` has an independent credit window. The initial window is
-**implicit** — no `WindowUpdate` is needed to open it. An offer acknowledged by the box
-sets the initial credit and credit limit in each direction to the **receiver's**
-advertised value times `1048576` bytes. The two values need not match and apply separately
-to every connection for the life of the session. If the response has no acknowledgement,
-both directions **MUST** use `1048576` bytes (1 MiB), even if the request included an
-offer. An earlier v3 box ignores the offer bits and returns no acknowledgement; an
-earlier v3 consumer sends no offer and receives an unextended response.
+**implicit** — no `WindowUpdate` is needed to open it. In each direction, the initial
+credit and the credit limit are the **receiver's** advertised `receiveWindowMiB` times
+`1048576` bytes: the consumer's from the ListenRequest for box → consumer data, the box's
+from the ListenResponse for consumer → box data. The two values need not match, are
+fixed for the life of the session, and apply separately to every connection.
+
+A sender therefore has at most **one** window of uncredited `Data` outstanding per
+connection, and pauses there until a `WindowUpdate` arrives.
 
 - A sender **MUST NOT** send a `Data` payload larger than its remaining credit, and
   **MUST** deduct the payload length from that credit.
@@ -241,8 +249,10 @@ earlier v3 consumer sends no offer and receives an unextended response.
   and **MUST** clamp the running total to that same limit.
 - A `WindowUpdate` with credit `0` **MUST NOT** be sent.
 - A receiver **MUST** enforce a hard cap of twice its receive window in **retained** bytes per
-  `connID` (one window of slack for in-flight credit races) and **MUST** `Reset` the
-  connection rather than retain beyond it. "Retained" counts every received byte the
+  `connID` and **MUST** `Reset` the
+  connection rather than retain beyond it. The second window is receiver-side slack for
+  credit races, not a send allowance: a conforming sender never exceeds one window.
+  "Retained" counts every received byte the
   receiver still holds, including bytes it has taken out of its queue for a write that
   has not yet completed — accounting only the queue would let a blocked write hide
   retained data and admit a further window behind it.
@@ -284,7 +294,7 @@ what makes an orderly application shutdown (e.g. `http.Server.Shutdown`) possibl
 
 ## 7. Extension policy
 
-v3 is deliberately **strict and closed**:
+Version 4 is deliberately **strict and closed**:
 
 - Every unknown frame type **MUST** be rejected as a protocol violation. There is **no**
   "ignore unknown frames" rule, because a frame the receiver cannot interpret may carry
@@ -292,11 +302,10 @@ v3 is deliberately **strict and closed**:
   the same connection.
 - All type values other than `0x01`–`0x0D` are **reserved**. `0x0E`–`0x7F` are reserved
   for future core revisions; `0x80`–`0xFF` are reserved and **MUST NOT** be used for
-  private experiments on a session that claims version 3.
+  private experiments on a session that claims version 4.
 - The undefined bits in `ListenRequest.flags` are reserved, **MUST** be sent as zero,
-  and **MUST** be ignored on receipt. This is the one forward-compatible offer slot in
-  v3. Credit negotiation uses formerly reserved request bits and extends the response
-  only when the request indicates that the consumer understands the extension.
+  and **MUST** be ignored on receipt. They are for hints a box may safely ignore; they
+  **MUST NOT** change the meaning of any other field.
 - An incompatible change to frame types, fields or semantics requires a new `version`
   in the preamble.
 
@@ -307,8 +316,8 @@ An implementation **MUST** enforce all of these before allocating:
 | bound | value |
 |-------|-------|
 | frame payload (`maxFrame`) | 1 MiB |
-| per-connection receive window, per direction | 1–16 MiB if negotiated, otherwise 1 MiB |
-| retained inbound bytes per connection, per receiver | twice the applicable receive window (2–32 MiB) |
+| per-connection receive window, per direction | 1–16 MiB, advertised by the receiver |
+| retained inbound bytes per connection, per receiver | twice its own receive window (2–32 MiB) |
 | per-connection send queue, including bytes in a carrier write | 1 MiB |
 | Reset / ListenerClosed reason | 256 bytes |
 | Accept address, ListenRequest/Response address | 256 bytes |

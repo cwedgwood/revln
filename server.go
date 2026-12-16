@@ -59,7 +59,8 @@ type ListenFunc func(ctx context.Context, network, address string) (net.Listener
 type ErrListen struct {
 	// Code is the ErrorCode the consumer will see. Use CodeDenied for a policy refusal,
 	// CodeUnsupportedNetwork for a network you do not implement, CodeAddrInUse only when
-	// the address really is taken (the consumer treats it as retryable).
+	// the address really is taken (the consumer treats it as retryable). A zero (CodeOK)
+	// or undefined Code is reported as CodeInternal.
 	Code ErrorCode
 	// Message is the diagnostic text the consumer receives verbatim, bounded to 512
 	// bytes on the wire. Say WHY, concretely: "port 30000 outside allowed range
@@ -117,9 +118,9 @@ type Server struct {
 	// stalled consumer. 0 selects DefaultHandshakeTimeout.
 	HandshakeTimeout time.Duration
 
-	// ReceiveWindowMiB is the per-connection receive credit offered to the consumer.
+	// ReceiveWindowMiB is the per-connection receive window this box advertises: how
+	// much each relayed connection lets the consumer send before waiting for credit.
 	// 0 selects DefaultReceiveWindowMiB; explicit values must be in 1..16.
-	// Sessions without window negotiation use 1 MiB regardless of this setting.
 	ReceiveWindowMiB int
 
 	// Logf is an optional logger; nil discards. Messages already begin with "revln:".
@@ -257,10 +258,17 @@ func (s *Server) Serve(ctx context.Context, carrier net.Conn) error {
 	if err := carrier.SetDeadline(time.Now().Add(hsTimeout)); err != nil {
 		return carrierDeadlineError("box", err)
 	}
-	stop := context.AfterFunc(ctx, func() { _ = carrier.SetDeadline(time.Now()) })
+	cancelled := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = carrier.SetDeadline(time.Now())
+		close(cancelled)
+	})
 
 	ln, rq, err := s.handshake(ctx, carrier)
 	if !stop() {
+		// The callback has started; let it finish so its expired deadline cannot land
+		// after the deferred restore and leak into the caller's carrier.
+		<-cancelled
 		if ln != nil {
 			ln.Close()
 		}
@@ -286,21 +294,28 @@ func (s *Server) Serve(ctx context.Context, carrier net.Conn) error {
 // handshake validates the peer preamble, reads the ListenRequest, applies the host's
 // policy, and answers with a ListenResponse. On success it returns the bound listener.
 // On failure it has already told the consumer why (best effort).
+//
+// The exchange is lockstep (PROTOCOL.md §2): the box preamble follows the consumer's and
+// the consumer sends its request only after reading it, so no step needs to read and
+// write at once and a carrier with no buffering (net.Pipe) cannot stall it.
 func (s *Server) handshake(ctx context.Context, carrier net.Conn) (net.Listener, *listenRequest, error) {
-	cw := newChanWriter(carrier)
-	reject := func(code ErrorCode, network, address, msg string) {
-		rs := &listenResponse{Code: code, Message: safeText(msg, maxMessageLen)}
-		_ = writePreamble(carrier)
-		_ = cw.writeFrame(frameListenResponse, controlConnID, rs.encode())
-	}
-
 	if err := readPreamble(carrier); err != nil {
 		// A version mismatch is worth telling the peer about; a non-revln peer is not.
 		if _, ok := errors.AsType[*VersionError](err); ok {
-			reject(CodeInternal, "", "", err.Error())
+			announceVersion(carrier)
 		}
 		return nil, nil, fmt.Errorf("revln: read peer preamble: %w", err)
 	}
+	if err := writePreamble(carrier); err != nil {
+		return nil, nil, fmt.Errorf("revln: send preamble: %w", err)
+	}
+
+	cw := newChanWriter(carrier)
+	reject := func(code ErrorCode, network, address, msg string) {
+		rs := &listenResponse{Code: code, Message: safeText(msg, maxMessageLen)}
+		_ = cw.writeFrame(frameListenResponse, controlConnID, rs.encode())
+	}
+
 	typ, id, payload, err := readFrame(carrier)
 	if err != nil {
 		return nil, nil, fmt.Errorf("revln: read listen request: %w", err)
@@ -356,22 +371,33 @@ func (s *Server) handshake(ctx context.Context, carrier net.Conn) (net.Listener,
 		return nil, nil, fmt.Errorf("revln: bound listener address is not representable: %w", err)
 	}
 	rs := &listenResponse{
-		Code:    CodeOK,
-		Network: boundNet,
-		Address: boundAddr,
-	}
-	if rq.ReceiveWindowMiB != 0 {
-		rs.ReceiveWindowMiB = cmp.Or(s.ReceiveWindowMiB, DefaultReceiveWindowMiB)
-	}
-	if err := writePreamble(carrier); err != nil {
-		ln.Close()
-		return nil, nil, fmt.Errorf("revln: send preamble: %w", err)
+		Code:             CodeOK,
+		ReceiveWindowMiB: receiveWindowMiB(s.ReceiveWindowMiB),
+		Network:          boundNet,
+		Address:          boundAddr,
 	}
 	if err := cw.writeFrame(frameListenResponse, controlConnID, rs.encode()); err != nil {
 		ln.Close()
 		return nil, nil, fmt.Errorf("revln: send listen response: %w", err)
 	}
 	return ln, rq, nil
+}
+
+// announceVersion sends this box's preamble to a consumer of another version, so it can
+// report both versions, and then gives up on the session. A consumer of an earlier
+// version may pipeline a request this version cannot parse, and read the preamble only
+// once it has finished writing. Input is therefore discarded, without parsing, until the
+// consumer closes the carrier or a bound is reached; returning earlier could let the
+// carrier's owner close it under a write the consumer has not finished. The handshake
+// deadline bounds the wait.
+func announceVersion(carrier net.Conn) {
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		_, _ = io.CopyN(io.Discard, carrier, frameHdrLen+maxFrame)
+	}()
+	_ = writePreamble(carrier)
+	<-drained
 }
 
 // classifyListenError maps a policy/bind failure onto a wire ErrorCode. An explicit
@@ -383,7 +409,12 @@ func classifyListenError(err error) (ErrorCode, string) {
 		if msg == "" && el.Err != nil {
 			msg = el.Err.Error()
 		}
-		return el.Code, msg
+		code := el.Code
+		if code == CodeOK || !code.known() {
+			// A refusal cannot report success, and the consumer rejects undefined codes.
+			code = CodeInternal
+		}
+		return code, msg
 	}
 	if errors.Is(err, ErrAddrInUse) {
 		return CodeAddrInUse, err.Error()
@@ -447,7 +478,7 @@ func safeText(s string, max int) string {
 // consumer stalls backpressures only ITSELF — its window closes and its own writes/pump
 // block — without head-of-line-blocking the other connections on the shared carrier.
 func (s *Server) session(parent context.Context, carrier net.Conn, ln net.Listener, rq *listenRequest, ttl time.Duration) error {
-	windows := sessionWindows(cmp.Or(s.ReceiveWindowMiB, DefaultReceiveWindowMiB), rq.ReceiveWindowMiB)
+	windows := sessionWindows(receiveWindowMiB(s.ReceiveWindowMiB), rq.ReceiveWindowMiB)
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 

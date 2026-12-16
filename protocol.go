@@ -3,7 +3,7 @@
 
 package revln
 
-// This file implements the native wire protocol (v3), shared by the box side
+// This file implements the native wire protocol (v4), shared by the box side
 // (server.go) and consumer side (listen.go). It is self-identifying and versioned
 // independently of any carrier; see PROTOCOL.md for the normative specification.
 //
@@ -20,6 +20,7 @@ package revln
 // connID >= 1.
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -33,7 +34,7 @@ import (
 // package. Both peers send it in the preamble; a mismatch fails the handshake with a
 // *VersionError before any framing is attempted, so a stale binary on either end
 // cannot silently mis-parse frames. Bump on any incompatible wire change.
-const ProtocolVersion uint16 = 3
+const ProtocolVersion uint16 = 4
 
 // protoMagic makes the native protocol self-identifying: a peer that is not speaking
 // revln (an HTTP server, a TLS record, a proxy error page) is rejected immediately
@@ -42,7 +43,7 @@ const protoMagic = "REVLN\x00"
 
 const preambleLen = len(protoMagic) + 2
 
-// Frame types (wire protocol v3). The set reproduces TCP's observable connection
+// Frame types (wire protocol v4). The set reproduces TCP's observable connection
 // lifecycle over one multiplexed carrier, plus control frames that make the listen
 // request, its result, listener shutdown, and clean session drain expressible natively.
 //
@@ -57,8 +58,8 @@ const (
 	frameReset        byte = 0x06 // both  connID>0  abortive close (RST); payload MAY be a UTF-8 reason (<= maxResetReason)
 	frameWindowUpdate byte = 0x07 // both  connID>0  payload = credit:uint32 (BE) of freed receive buffer
 
-	frameListenRequest  byte = 0x08 // C->B  connID==0  requested network+address, TTL, flags
-	frameListenResponse byte = 0x09 // B->C  connID==0  result code + message + actual bound network+address
+	frameListenRequest  byte = 0x08 // C->B  connID==0  TTL, flags, receive window, requested network+address
+	frameListenResponse byte = 0x09 // B->C  connID==0  result code, receive window, message, actual bound network+address
 	frameCloseListener  byte = 0x0A // C->B  connID==0  stop accepting and release the bound address; payload MUST be empty
 	frameListenerClosed byte = 0x0B // B->C  connID==0  the remote listener is no longer accepting; payload MAY be a UTF-8 reason
 	frameCloseSession   byte = 0x0C // C->B  connID==0  listener is closed and all handed-out conns settled; payload MUST be empty
@@ -76,11 +77,11 @@ const maxFrame = 1 << 20 // 1 MiB
 
 const (
 	mib                 = 1 << 20
-	legacyReceiveWindow = mib
 	maxSendQueue        = mib
+	minReceiveWindowMiB = 1
 	maxReceiveWindowMiB = 16
-	// DefaultReceiveWindowMiB is the per-connection receive credit offered to a
-	// capable peer when ReceiveWindowMiB is zero.
+	// DefaultReceiveWindowMiB is the per-connection receive window advertised when
+	// ReceiveWindowMiB is zero.
 	DefaultReceiveWindowMiB = 8
 )
 
@@ -90,11 +91,17 @@ type creditWindows struct {
 	send int // the peer's advertised receive window, in bytes
 }
 
-func sessionWindows(localMiB, peerMiB int) creditWindows {
-	if peerMiB == 0 {
-		return creditWindows{recv: legacyReceiveWindow, send: legacyReceiveWindow}
-	}
-	return creditWindows{recv: localMiB * mib, send: peerMiB * mib}
+func sessionWindows(localMiB, peerMiB uint8) creditWindows {
+	return creditWindows{recv: int(localMiB) * mib, send: int(peerMiB) * mib}
+}
+
+// receiveWindowMiB resolves a validated configuration value to the advertised window.
+func receiveWindowMiB(configured int) uint8 {
+	return uint8(cmp.Or(configured, DefaultReceiveWindowMiB))
+}
+
+func validWindowMiB(n uint8) bool {
+	return n >= minReceiveWindowMiB && n <= maxReceiveWindowMiB
 }
 
 func addCredit(remaining, limit int, credit uint32) int {
@@ -104,7 +111,8 @@ func addCredit(remaining, limit int, credit uint32) int {
 
 func validateReceiveWindowMiB(n int) error {
 	if n < 0 || n > maxReceiveWindowMiB {
-		return fmt.Errorf("revln: ReceiveWindowMiB must be in 0..%d (got %d)", maxReceiveWindowMiB, n)
+		return fmt.Errorf("revln: ReceiveWindowMiB must be 0 (default) or %d..%d (got %d)",
+			minReceiveWindowMiB, maxReceiveWindowMiB, n)
 	}
 	return nil
 }
@@ -159,11 +167,16 @@ func writePreamble(w io.Writer) error {
 // ErrNotRevln; a wrong version is a *VersionError.
 func readPreamble(r io.Reader) error {
 	var b [preambleLen]byte
-	if _, err := io.ReadFull(r, b[:]); err != nil {
+	// The magic is checked before waiting for the version, so a peer that is not revln
+	// is identified by its first six bytes alone.
+	if _, err := io.ReadFull(r, b[:len(protoMagic)]); err != nil {
 		return err
 	}
 	if string(b[:len(protoMagic)]) != protoMagic {
 		return ErrNotRevln
+	}
+	if _, err := io.ReadFull(r, b[len(protoMagic):]); err != nil {
+		return err
 	}
 	if v := binary.BigEndian.Uint16(b[len(protoMagic):]); v != ProtocolVersion {
 		return &VersionError{Local: ProtocolVersion, Remote: v}
@@ -175,47 +188,46 @@ func readPreamble(r io.Reader) error {
 
 // listenRequest is the consumer's remote-listen request, carried on connID 0.
 //
-//	ttlSeconds:uint32 | flags:uint8 | network(str16) | address(str16)
+//	ttlSeconds:uint32 | flags:uint8 | receiveWindowMiB:uint8 | network(str16) | address(str16)
 type listenRequest struct {
 	Network          string
 	Address          string
 	TTLSeconds       uint32
 	Once             bool
-	ReceiveWindowMiB int
+	ReceiveWindowMiB uint8
 }
 
-const (
-	flagOnce    uint8 = 1 << 0
-	windowShift       = 1
-	windowMask  uint8 = 0x3E // bits 1–5, zero means no offer
-)
+const flagOnce uint8 = 1 << 0
+
+const listenRequestFixedLen = 4 + 1 + 1
 
 func (rq *listenRequest) encode() []byte {
-	b := make([]byte, 0, 5+2+len(rq.Network)+2+len(rq.Address))
+	b := make([]byte, 0, listenRequestFixedLen+2+len(rq.Network)+2+len(rq.Address))
 	b = binary.BigEndian.AppendUint32(b, rq.TTLSeconds)
-	flags := uint8(rq.ReceiveWindowMiB) << windowShift
+	var flags uint8
 	if rq.Once {
 		flags |= flagOnce
 	}
-	b = append(b, flags)
+	b = append(b, flags, rq.ReceiveWindowMiB)
 	b = appendString16(b, rq.Network)
 	b = appendString16(b, rq.Address)
 	return b
 }
 
 func decodeListenRequest(p []byte) (*listenRequest, error) {
-	if len(p) < 5 {
+	if len(p) < listenRequestFixedLen {
 		return nil, fmt.Errorf("revln: short ListenRequest (%d bytes)", len(p))
 	}
 	rq := &listenRequest{
 		TTLSeconds:       binary.BigEndian.Uint32(p[0:4]),
 		Once:             p[4]&flagOnce != 0,
-		ReceiveWindowMiB: int((p[4] & windowMask) >> windowShift),
+		ReceiveWindowMiB: p[5],
 	}
-	if err := validateReceiveWindowMiB(rq.ReceiveWindowMiB); err != nil {
-		return nil, fmt.Errorf("revln: invalid ListenRequest credit offer: %w: %w", err, ErrProtocol)
+	if !validWindowMiB(rq.ReceiveWindowMiB) {
+		return nil, fmt.Errorf("revln: ListenRequest receive window %d MiB outside %d..%d: %w",
+			rq.ReceiveWindowMiB, minReceiveWindowMiB, maxReceiveWindowMiB, ErrProtocol)
 	}
-	rest := p[5:]
+	rest := p[listenRequestFixedLen:]
 	var err error
 	if rq.Network, rest, err = takeString16(rest, maxNetworkLen); err != nil {
 		return nil, fmt.Errorf("revln: ListenRequest network: %w", err)
@@ -237,31 +249,31 @@ func decodeListenRequest(p []byte) (*listenRequest, error) {
 
 // listenResponse is the box's answer, carried on connID 0.
 //
-//	code:uint8 | message(str16) | network(str16) | address(str16) | [receiveWindowMiB:uint8]
+//	code:uint8 | receiveWindowMiB:uint8 | message(str16) | network(str16) | address(str16)
 //
-// On success code is CodeOK, message is empty, and network/address are the ACTUAL bound
-// values (so a requested port 0 comes back as the real ephemeral port).
+// On success code is CodeOK, receiveWindowMiB is the box's receive window, message is
+// empty, and network/address are the ACTUAL bound values (so a requested port 0 comes back
+// as the real ephemeral port). A refusal carries a zero window: no session follows it.
 type listenResponse struct {
 	Code             ErrorCode
+	ReceiveWindowMiB uint8
 	Message          string
 	Network          string
 	Address          string
-	ReceiveWindowMiB int
 
 	// addr is the parsed form of Network/Address, filled in by the consumer's handshake
 	// after validation. It is not part of the wire encoding.
 	addr net.Addr
 }
 
+const listenResponseFixedLen = 1 + 1
+
 func (rs *listenResponse) encode() []byte {
-	b := make([]byte, 0, 1+6+len(rs.Message)+len(rs.Network)+len(rs.Address)+1)
-	b = append(b, byte(rs.Code))
+	b := make([]byte, 0, listenResponseFixedLen+6+len(rs.Message)+len(rs.Network)+len(rs.Address))
+	b = append(b, byte(rs.Code), rs.ReceiveWindowMiB)
 	b = appendString16(b, rs.Message)
 	b = appendString16(b, rs.Network)
 	b = appendString16(b, rs.Address)
-	if rs.ReceiveWindowMiB != 0 {
-		b = append(b, byte(rs.ReceiveWindowMiB))
-	}
 	return b
 }
 
@@ -270,11 +282,18 @@ func (rs *listenResponse) encode() []byte {
 const maxMessageLen = 512
 
 func decodeListenResponse(p []byte) (*listenResponse, error) {
-	if len(p) < 1 {
+	if len(p) < listenResponseFixedLen {
 		return nil, fmt.Errorf("revln: short ListenResponse (%d bytes)", len(p))
 	}
-	rs := &listenResponse{Code: ErrorCode(p[0])}
-	rest := p[1:]
+	rs := &listenResponse{Code: ErrorCode(p[0]), ReceiveWindowMiB: p[1]}
+	switch {
+	case rs.Code == CodeOK && !validWindowMiB(rs.ReceiveWindowMiB):
+		return nil, fmt.Errorf("revln: ListenResponse receive window %d MiB outside %d..%d: %w",
+			rs.ReceiveWindowMiB, minReceiveWindowMiB, maxReceiveWindowMiB, ErrProtocol)
+	case rs.Code != CodeOK && rs.ReceiveWindowMiB != 0:
+		return nil, fmt.Errorf("revln: ListenResponse refusal carries a receive window: %w", ErrProtocol)
+	}
+	rest := p[listenResponseFixedLen:]
 	var err error
 	if rs.Message, rest, err = takeString16(rest, maxMessageLen); err != nil {
 		return nil, fmt.Errorf("revln: ListenResponse message: %w", err)
@@ -286,10 +305,7 @@ func decodeListenResponse(p []byte) (*listenResponse, error) {
 		return nil, fmt.Errorf("revln: ListenResponse address: %w", err)
 	}
 	if len(rest) != 0 {
-		if rs.Code != CodeOK || len(rest) != 1 || rest[0] == 0 || rest[0] > maxReceiveWindowMiB {
-			return nil, fmt.Errorf("revln: invalid ListenResponse credit acknowledgement: %w", ErrProtocol)
-		}
-		rs.ReceiveWindowMiB = int(rest[0])
+		return nil, fmt.Errorf("revln: ListenResponse has %d trailing bytes: %w", len(rest), ErrProtocol)
 	}
 	// Every textual field is normatively UTF-8 (PROTOCOL.md §4.2). Validating on decode
 	// means a diagnostic message or a bound address is never handed to an application, a
@@ -427,14 +443,14 @@ func readFrame(r io.Reader) (typ byte, connID uint32, payload []byte, err error)
 	return
 }
 
-// checkFrame enforces the v3 structural rules that are independent of direction: which
+// checkFrame enforces the v4 structural rules that are independent of direction: which
 // frame types may appear on the control connID, which must appear on a data connID, and
 // the per-type payload constraints (empty, bounded reason, fixed width). It does NOT
 // enforce direction — each side additionally rejects the types its peer must never send.
 //
-// Extension policy (v3 is strict): every unknown type is a protocol violation. There is
+// Extension policy (strict): every unknown type is a protocol violation. There is
 // no "ignore unknown frames" rule, because a frame the receiver cannot interpret may
-// carry state the sender assumes was applied. A future version must be negotiated in the
+// carry state the sender assumes was applied. A future version must be signalled in the
 // preamble, not smuggled in as a new type.
 func checkFrame(typ byte, connID uint32, payload []byte) error {
 	control := connID == controlConnID

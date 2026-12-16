@@ -274,7 +274,7 @@ func ExampleNewHandler() {
 
 	// Output:
 	// policy-less server refused at construction
-	// plain GET -> 426 revln/3
+	// plain GET -> 426 revln/4
 	// upgraded and bound on tcp
 	// cancelling the handler context ends sessions: true
 }

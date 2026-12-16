@@ -100,7 +100,7 @@ func TestAcceptSurfacesProtocolViolation(t *testing.T) {
 		{"data_on_control_id", frameData, controlConnID, []byte("x")},
 		{"accept_on_control_id", frameAccept, controlConnID, nil},
 		{"consumer_only_frame_from_box", frameCloseListener, controlConnID, nil},
-		{"duplicate_listen_response", frameListenResponse, controlConnID, (&listenResponse{Code: CodeOK, Network: "tcp", Address: "127.0.0.1:1"}).encode()},
+		{"duplicate_listen_response", frameListenResponse, controlConnID, (&listenResponse{Code: CodeOK, ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:1"}).encode()},
 		{"oversized_reset_reason", frameReset, 1, bytes.Repeat([]byte("r"), maxResetReason+1)},
 	}
 	for _, tc := range cases {
@@ -114,12 +114,12 @@ func TestAcceptSurfacesProtocolViolation(t *testing.T) {
 				if err := readPreamble(box); err != nil {
 					return
 				}
+				_ = writePreamble(box)
 				if _, _, _, err := readFrame(box); err != nil {
 					return
 				}
-				_ = writePreamble(box)
 				cw := newChanWriter(box)
-				rs := &listenResponse{Code: CodeOK, Network: "tcp", Address: "127.0.0.1:1"}
+				rs := &listenResponse{Code: CodeOK, ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:1"}
 				if err := cw.writeFrame(frameListenResponse, controlConnID, rs.encode()); err != nil {
 					return
 				}

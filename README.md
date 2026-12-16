@@ -245,8 +245,9 @@ Per-connection flow control means a slow connection cannot head-of-line-block th
   per-connection sender can block *inside* a carrier write. Such a connection persists
   (with its goroutine) until `Listener.Close` or the session TTL — like TCP holding data
   at a zero window until its own timeout. This is why a finite `MaxTTL` is the default.
-- **The accept backlog is a shared resource.** Beyond `ListenOptions.Backlog` (default
-  128) a new inbound connection is reset rather than queued.
+- **The accept backlog is a shared resource.** `ListenOptions.Backlog` counts
+  connections, not bytes: beyond it (default 128) a new inbound connection is reset
+  rather than queued.
 - **The control path is bounded too.** Neither side's frame demultiplexer ever writes to
   the carrier it is reading — that would deadlock against a peer blocked in the mirror
   write — so control frames it raises are queued for a dedicated writer. A peer that
@@ -260,26 +261,31 @@ Per session, the worst case is bounded and computable:
 | resource | bound |
 |----------|-------|
 | one frame in flight | 1 MiB (`maxFrame`) |
-| receive window, per connection | 8 MiB by default if negotiated, configurable from 1–16 MiB; 1 MiB if not negotiated |
-| retained inbound bytes, per connection | twice the local receive window |
+| receive window, per connection | the receiver's `ReceiveWindowMiB`: 8 MiB by default, 1–16 MiB |
+| retained inbound bytes, per connection | twice the local receive window (hard cap) |
 | consumer send queue, per connection | 1 MiB, counting bytes inside a carrier write |
 | concurrent connections | `Server.MaxConns` (default 256) |
-| unaccepted backlog, consumer side | `ListenOptions.Backlog` (default 128) |
+| unaccepted backlog, consumer side | `ListenOptions.Backlog` connections (default 128) |
 | queued control frames, per session | 1024, then the session fails |
 
 Both caps count every byte still held, including bytes handed to a socket or carrier
 write that has not returned — so a peer that stops reading cannot make a blocked write
 hide retained data and admit another window behind it.
 
-Set `Server.ReceiveWindowMiB` or `ListenOptions.ReceiveWindowMiB` to change how much each
-endpoint lets the other send before waiting for credit. The values can differ. If either
-peer does not support credit negotiation, both directions use 1 MiB without changing the
-v3 preamble.
+`Server.ReceiveWindowMiB` and `ListenOptions.ReceiveWindowMiB` set how much each side
+lets the other send on one connection before waiting for credit. Each side advertises
+its own value in the handshake; the two can differ. A sender pauses after **one**
+uncredited window per connection. Twice the window is only the receiver's hard cap on
+retained input, slack for credit races: a peer that exceeds it is reset, and a
+conforming peer never reaches it.
 
-A default-configured box session can retain up to `256 × 16 MiB` of inbound data with
-negotiated credit, or `256 × 2 MiB` without it. These are byte-accounting limits, not
-preallocations or heap size limits. Lower `ReceiveWindowMiB` or `MaxConns` if that is
-too much; a negative `MaxConns` means unlimited and must be set deliberately.
+A default-configured box session can therefore retain up to `256 × 2 × 8 MiB` = 4 GiB
+of inbound data, and normally no more than one window per connection. These are
+byte-accounting limits, not preallocations or heap size limits. Lower
+`ReceiveWindowMiB` or `MaxConns` if that is too much; a negative `MaxConns` means
+unlimited and must be set deliberately. Setting `ReceiveWindowMiB: 1` on both sides
+gives 1 MiB windows and a `256 × 2 MiB` = 512 MiB worst case, at the cost of throughput
+on high-latency carriers.
 
 ### Other differences
 
@@ -340,14 +346,32 @@ deliberately not attempted.
 
 ## Wire protocol
 
-See [PROTOCOL.md](PROTOCOL.md) for the normative v3 specification: the self-identifying
+See [PROTOCOL.md](PROTOCOL.md) for the normative v4 specification: the self-identifying
 preamble, the reserved control connection, the listen request/response, the frame mux,
 flow control, and the (strict, closed) extension policy.
 
+## Upgrading
+
+Both ends of a session must speak the same native protocol version; there is no
+fallback. `ProtocolVersion` 4 (module `v0.3.0` and later) does not interoperate with
+version 3 (`v0.1.0`, `v0.2.0`). A mismatch fails at once with a `*revln.VersionError`
+naming both versions, or, over `revln/http`, with a `426` whose `Upgrade` header names
+the token the endpoint speaks (`revln/4`). Upgrade both ends together.
+
+If revln also carries the path you use to manage the far end, so that a failed upgrade
+would cut you off, stage the cutover: install the new build on the far end alongside
+the old one, switch both sides, and have the far end roll back automatically if no
+consumer reconnects within a bound you choose.
+
+Use keyed struct literals for `Server`, `ListenOptions` and the `revln/http` option
+types. They gain fields as the API grows; positional literals stop compiling when that
+happens.
+
 ## Status
 
-Pre-release; pure standard library, zero external module dependencies. The API and wire
-protocol may change until the first release tag.
+Pure standard library, zero external module dependencies. Until a 1.0 release, a minor release
+may change the API or the wire protocol; incompatible wire changes always bump
+`ProtocolVersion` and are called out in the release tag.
 
 ## License
 
