@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -619,11 +620,8 @@ func TestServerRejectsMalformedListenRequest(t *testing.T) {
 		payload []byte
 	}{
 		{"truncated request", frameListenRequest, controlConnID, []byte{0, 0}},
-		{"oversized network", frameListenRequest, controlConnID, func() []byte {
-			b := []byte{0, 0, 0, 0, 0, DefaultReceiveWindowMiB}
-			b = append(b, 0xff, 0xff) // claims a 65535-byte network
-			return append(b, bytes.Repeat([]byte("t"), 200)...)
-		}()},
+		{"oversized network", frameListenRequest, controlConnID, (&listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: strings.Repeat("t", maxNetworkLen+1), Address: "127.0.0.1:0"}).encode()},
+		{"oversized address", frameListenRequest, controlConnID, (&listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: strings.Repeat("1", maxAddrLen+1)}).encode()},
 		{"trailing bytes", frameListenRequest, controlConnID, append((&listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:0"}).encode(), 'x')},
 		{"wrong first frame", frameData, 1, []byte("hello")},
 		{"control frame on data id", frameListenRequest, 7, (&listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:0"}).encode()},
@@ -635,7 +633,14 @@ func TestServerRejectsMalformedListenRequest(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			consumer, box := tcpCarrier(t)
 			defer consumer.Close()
-			srv := &Server{Listen: LoopbackPolicy(0, 0), HandshakeTimeout: 2 * time.Second}
+			var policyCalled atomic.Bool
+			srv := &Server{
+				Listen: func(ctx context.Context, network, address string) (net.Listener, error) {
+					policyCalled.Store(true)
+					return LoopbackPolicy(0, 0)(ctx, network, address)
+				},
+				HandshakeTimeout: 2 * time.Second,
+			}
 			errc := make(chan error, 1)
 			go func() { errc <- srv.Serve(t.Context(), box); box.Close() }()
 			if err := writePreamble(consumer); err != nil {
@@ -649,6 +654,9 @@ func TestServerRejectsMalformedListenRequest(t *testing.T) {
 			case err := <-errc:
 				if err == nil {
 					t.Fatal("Serve accepted a malformed listen request")
+				}
+				if policyCalled.Load() {
+					t.Fatal("a malformed request reached the listen policy")
 				}
 			case <-time.After(3 * time.Second):
 				t.Fatal("Serve did not reject the malformed request")

@@ -445,7 +445,7 @@ func readFrame(r io.Reader) (typ byte, connID uint32, payload []byte, err error)
 //
 // Extension policy (strict): every unknown type is a protocol violation. There is
 // no "ignore unknown frames" rule, because a frame the receiver cannot interpret may
-// carry state the sender assumes was applied. A future version must be negotiated in the
+// carry state the sender assumes was applied. A future version must be signalled in the
 // preamble, not smuggled in as a new type.
 func checkFrame(typ byte, connID uint32, payload []byte) error {
 	control := connID == controlConnID

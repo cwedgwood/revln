@@ -192,13 +192,9 @@ func TestHandshakeResponseBounded(t *testing.T) {
 	go func() {
 		_ = writePreamble(box)
 		cw := newChanWriter(box)
-		// A ListenResponse whose address field claims 65535 bytes but is truncated.
-		p := []byte{byte(CodeOK), DefaultReceiveWindowMiB}
-		p = append(p, 0, 0) // empty message
-		p = append(p, 0, 3, 't', 'c', 'p')
-		p = append(p, 0xff, 0xff) // absurd address length
-		p = append(p, bytes.Repeat([]byte("a"), 300)...)
-		_ = cw.writeFrame(frameListenResponse, controlConnID, p)
+		// A complete ListenResponse whose address is one byte over the bound.
+		rs := &listenResponse{Code: CodeOK, ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: strings.Repeat("a", maxAddrLen+1)}
+		_ = cw.writeFrame(frameListenResponse, controlConnID, rs.encode())
 		io.Copy(io.Discard, box)
 	}()
 	_, err := Listen(t.Context(), consumer, "tcp", "127.0.0.1:0",
@@ -206,8 +202,8 @@ func TestHandshakeResponseBounded(t *testing.T) {
 	if err == nil {
 		t.Fatal("Listen accepted an over-long address field")
 	}
-	if !strings.Contains(err.Error(), "address") {
-		t.Fatalf("error %v does not name the offending field", err)
+	if !strings.Contains(err.Error(), "address") || !strings.Contains(err.Error(), "exceeds max") {
+		t.Fatalf("error %v does not report the address length bound", err)
 	}
 }
 

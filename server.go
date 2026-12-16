@@ -59,7 +59,8 @@ type ListenFunc func(ctx context.Context, network, address string) (net.Listener
 type ErrListen struct {
 	// Code is the ErrorCode the consumer will see. Use CodeDenied for a policy refusal,
 	// CodeUnsupportedNetwork for a network you do not implement, CodeAddrInUse only when
-	// the address really is taken (the consumer treats it as retryable).
+	// the address really is taken (the consumer treats it as retryable). A zero (CodeOK)
+	// or undefined Code is reported as CodeInternal.
 	Code ErrorCode
 	// Message is the diagnostic text the consumer receives verbatim, bounded to 512
 	// bytes on the wire. Say WHY, concretely: "port 30000 outside allowed range
@@ -286,21 +287,47 @@ func (s *Server) Serve(ctx context.Context, carrier net.Conn) error {
 // handshake validates the peer preamble, reads the ListenRequest, applies the host's
 // policy, and answers with a ListenResponse. On success it returns the bound listener.
 // On failure it has already told the consumer why (best effort).
+//
+// The box preamble is written as soon as the consumer's is validated, concurrently with
+// reading the request, so neither a consumer that waits for it nor a carrier with no
+// buffering (net.Pipe) can stall the exchange.
 func (s *Server) handshake(ctx context.Context, carrier net.Conn) (net.Listener, *listenRequest, error) {
-	cw := newChanWriter(carrier)
-	reject := func(code ErrorCode, network, address, msg string) {
-		rs := &listenResponse{Code: code, Message: safeText(msg, maxMessageLen)}
-		_ = writePreamble(carrier)
-		_ = cw.writeFrame(frameListenResponse, controlConnID, rs.encode())
-	}
-
 	if err := readPreamble(carrier); err != nil {
 		// A version mismatch is worth telling the peer about; a non-revln peer is not.
 		if _, ok := errors.AsType[*VersionError](err); ok {
-			reject(CodeInternal, "", "", err.Error())
+			announceVersion(carrier)
 		}
 		return nil, nil, fmt.Errorf("revln: read peer preamble: %w", err)
 	}
+
+	sent := make(chan error, 1)
+	go func() { sent <- writePreamble(carrier) }()
+	var (
+		joined      bool
+		preambleErr error
+	)
+	// preambleDone waits for the preamble write. With abort, nothing more will be sent,
+	// so a peer that is not reading must not hold the handshake until its deadline.
+	preambleDone := func(abort bool) error {
+		if !joined {
+			if abort {
+				_ = carrier.SetWriteDeadline(time.Now())
+			}
+			preambleErr, joined = <-sent, true
+		}
+		return preambleErr
+	}
+	defer preambleDone(true)
+
+	cw := newChanWriter(carrier)
+	reject := func(code ErrorCode, network, address, msg string) {
+		if preambleDone(false) != nil {
+			return
+		}
+		rs := &listenResponse{Code: code, Message: safeText(msg, maxMessageLen)}
+		_ = cw.writeFrame(frameListenResponse, controlConnID, rs.encode())
+	}
+
 	typ, id, payload, err := readFrame(carrier)
 	if err != nil {
 		return nil, nil, fmt.Errorf("revln: read listen request: %w", err)
@@ -361,7 +388,7 @@ func (s *Server) handshake(ctx context.Context, carrier net.Conn) (net.Listener,
 		Network:          boundNet,
 		Address:          boundAddr,
 	}
-	if err := writePreamble(carrier); err != nil {
+	if err := preambleDone(false); err != nil {
 		ln.Close()
 		return nil, nil, fmt.Errorf("revln: send preamble: %w", err)
 	}
@@ -370,6 +397,21 @@ func (s *Server) handshake(ctx context.Context, carrier net.Conn) (net.Listener,
 		return nil, nil, fmt.Errorf("revln: send listen response: %w", err)
 	}
 	return ln, rq, nil
+}
+
+// announceVersion sends this box's preamble to a consumer of another version, so it can
+// report both versions, and then gives up on the session. That consumer may be writing a
+// request this version cannot parse; a bounded amount is discarded meanwhile so a carrier
+// with no buffering still lets it reach its own preamble read.
+func announceVersion(carrier net.Conn) {
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		_, _ = io.CopyN(io.Discard, carrier, frameHdrLen+maxFrame)
+	}()
+	_ = writePreamble(carrier)
+	_ = carrier.SetReadDeadline(time.Now())
+	<-drained
 }
 
 // classifyListenError maps a policy/bind failure onto a wire ErrorCode. An explicit
@@ -381,7 +423,12 @@ func classifyListenError(err error) (ErrorCode, string) {
 		if msg == "" && el.Err != nil {
 			msg = el.Err.Error()
 		}
-		return el.Code, msg
+		code := el.Code
+		if code == CodeOK || !code.known() {
+			// A refusal cannot report success, and the consumer rejects undefined codes.
+			code = CodeInternal
+		}
+		return code, msg
 	}
 	if errors.Is(err, ErrAddrInUse) {
 		return CodeAddrInUse, err.Error()

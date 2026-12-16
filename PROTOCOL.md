@@ -53,11 +53,16 @@ version  = 4
 
 - The consumer **MUST** send its preamble first and **MAY** pipeline the ListenRequest
   frame immediately after it, without waiting.
-- The box **MUST** read and validate the consumer's preamble before sending its own.
+- The box **MUST** read and validate the consumer's preamble before sending its own, and
+  **MUST** then send its own without waiting for the ListenRequest.
+- A carrier may provide no buffering at all. Each peer **MUST** therefore be able to
+  read the other's preamble while its own opening bytes are still being written; neither
+  may require the other to read first.
 - A peer whose first 6 bytes are not `magic` **MUST** be rejected as "not revln"; the
   receiver **MUST NOT** attempt to parse further bytes as frames.
 - A `version` other than 4 **MUST** cause the handshake to fail. The box **SHOULD**
-  still send its own preamble (so the consumer can learn the box's version) and
+  still send its own preamble (so the consumer can learn the box's version),
+  discarding without parsing a bounded amount of further input meanwhile, and
   **SHOULD** then close.
 
 There is no in-band version negotiation and no fallback: peers of different versions

@@ -356,10 +356,13 @@ func TestControlFrameCodecRejectsMalformed(t *testing.T) {
 	if _, err := decodeListenRequest([]byte{0, 0, 0, 0}); err == nil {
 		t.Fatal("truncated ListenRequest accepted")
 	}
-	over := append([]byte{0, 0, 0, 0, 0, DefaultReceiveWindowMiB}, 0, byte(maxNetworkLen+1))
-	over = append(over, bytes.Repeat([]byte("t"), maxNetworkLen+1)...)
-	if _, err := decodeListenRequest(over); err == nil {
-		t.Fatal("oversized network accepted")
+	over := (&listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: strings.Repeat("t", maxNetworkLen+1), Address: "127.0.0.1:0"}).encode()
+	if _, err := decodeListenRequest(over); err == nil || !strings.Contains(err.Error(), "exceeds max") {
+		t.Fatalf("oversized network: %v, want a length-bound rejection", err)
+	}
+	over = (&listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: strings.Repeat("1", maxAddrLen+1)}).encode()
+	if _, err := decodeListenRequest(over); err == nil || !strings.Contains(err.Error(), "exceeds max") {
+		t.Fatalf("oversized address: %v, want a length-bound rejection", err)
 	}
 	if _, err := decodeListenRequest(append(rqBytes(), 'x')); err == nil {
 		t.Fatal("trailing bytes accepted")
@@ -488,27 +491,27 @@ func TestBacklogFullRefusesNewConns(t *testing.T) {
 	}
 	r.waitConnCount(t, backlog, 3*time.Second)
 
-	// The next peers must be refused: their connection is closed/reset by the box. A reset
-	// can arrive before a non-blocking connect reports completion, so a dial that fails
-	// with ECONNRESET is a refusal too.
-	refused := 0
-	for range 4 {
+	// Every further peer must be refused: the box resets its connection. A reset can arrive
+	// before a non-blocking connect reports completion, so a dial that fails with a reset is
+	// a refusal too. Our own read deadline expiring is NOT a refusal: the box left the
+	// connection open.
+	isReset := func(err error) bool {
+		return slices.ContainsFunc(errnoReset, func(e error) bool { return errors.Is(err, e) })
+	}
+	for i := range 4 {
 		c, err := net.DialTimeout(r.L.Addr().Network(), r.Addr(), 3*time.Second)
-		if err != nil && slices.ContainsFunc(errnoReset, func(e error) bool { return errors.Is(err, e) }) {
-			refused++
-			continue
-		}
 		if err != nil {
-			t.Fatalf("dial box %s: %v", r.Addr(), err)
+			if isReset(err) {
+				continue
+			}
+			t.Fatalf("overflow peer %d: dial box %s: %v", i, r.Addr(), err)
 		}
 		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
-		if _, err := c.Read(make([]byte, 1)); err != nil {
-			refused++
-		}
+		n, err := c.Read(make([]byte, 1))
 		c.Close()
-	}
-	if refused == 0 {
-		t.Fatal("no connection was refused once the backlog was full")
+		if n != 0 || !(errors.Is(err, io.EOF) || isReset(err)) {
+			t.Fatalf("overflow peer %d: Read = (%d, %v), want a reset or EOF from the box", i, n, err)
+		}
 	}
 	// The listener never grew past the backlog.
 	if got := r.connCount(); got > backlog {
