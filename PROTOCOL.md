@@ -61,9 +61,10 @@ version  = 4
 - A peer whose first 6 bytes are not `magic` **MUST** be rejected as "not revln"; the
   receiver **MUST NOT** attempt to parse further bytes as frames.
 - A `version` other than 4 **MUST** cause the handshake to fail. The box **SHOULD**
-  still send its own preamble (so the consumer can learn the box's version),
-  discarding without parsing a bounded amount of further input meanwhile, and
-  **SHOULD** then close.
+  still send its own preamble (so the consumer can learn the box's version) and
+  **SHOULD** then close, after discarding further input without parsing it until the
+  consumer closes the carrier or a bound is reached. Closing earlier can cut off a
+  consumer that is still writing its request and has not yet read the preamble.
 
 There is no in-band version negotiation and no fallback: peers of different versions
 refuse each other here, before any frame is parsed. A future incompatible version is

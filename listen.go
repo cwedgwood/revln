@@ -312,21 +312,31 @@ func clientHandshake(br *bufio.Reader, w net.Conn, network, address string, opts
 	}
 	sent := make(chan error, 1)
 	go func() {
-		if err := writePreamble(w); err != nil {
-			sent <- fmt.Errorf("revln: send preamble: %w", err)
-			return
+		err := writePreamble(w)
+		if err != nil {
+			err = fmt.Errorf("revln: send preamble: %w", err)
+		} else if err = newChanWriter(w).writeFrame(frameListenRequest, controlConnID, rq.encode()); err != nil {
+			err = fmt.Errorf("revln: send listen request: %w", err)
 		}
-		if err := newChanWriter(w).writeFrame(frameListenRequest, controlConnID, rq.encode()); err != nil {
-			sent <- fmt.Errorf("revln: send listen request: %w", err)
-			return
+		sent <- err
+		if err != nil {
+			_ = w.SetReadDeadline(time.Now()) // wake the preamble read: nothing will follow
 		}
-		sent <- nil
 	}()
 	if err := readPreamble(br); err != nil {
-		// The peer's preamble is the more useful error: a mismatched box may never read
-		// the request still being written. Unblock and join the writer before returning.
-		_ = w.SetDeadline(time.Now())
-		<-sent
+		// A decoded verdict (wrong version, not revln) is the most useful error: a
+		// mismatched box may never read the request still being written. Otherwise
+		// prefer a write failure that ended the read over the read timeout it caused.
+		var werr error
+		select {
+		case werr = <-sent:
+		default:
+			_ = w.SetDeadline(time.Now())
+			<-sent
+		}
+		if _, verdict := errors.AsType[*VersionError](err); werr != nil && !verdict && !errors.Is(err, ErrNotRevln) {
+			return nil, werr
+		}
 		return nil, fmt.Errorf("revln: read peer preamble: %w", err)
 	}
 	if err := <-sent; err != nil {

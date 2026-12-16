@@ -258,10 +258,17 @@ func (s *Server) Serve(ctx context.Context, carrier net.Conn) error {
 	if err := carrier.SetDeadline(time.Now().Add(hsTimeout)); err != nil {
 		return carrierDeadlineError("box", err)
 	}
-	stop := context.AfterFunc(ctx, func() { _ = carrier.SetDeadline(time.Now()) })
+	cancelled := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = carrier.SetDeadline(time.Now())
+		close(cancelled)
+	})
 
 	ln, rq, err := s.handshake(ctx, carrier)
 	if !stop() {
+		// The callback has started; let it finish so its expired deadline cannot land
+		// after the deferred restore and leak into the caller's carrier.
+		<-cancelled
 		if ln != nil {
 			ln.Close()
 		}
@@ -301,7 +308,13 @@ func (s *Server) handshake(ctx context.Context, carrier net.Conn) (net.Listener,
 	}
 
 	sent := make(chan error, 1)
-	go func() { sent <- writePreamble(carrier) }()
+	go func() {
+		err := writePreamble(carrier)
+		sent <- err
+		if err != nil {
+			_ = carrier.SetReadDeadline(time.Now()) // wake the request read: no reply can follow
+		}
+	}()
 	var (
 		joined      bool
 		preambleErr error
@@ -330,6 +343,15 @@ func (s *Server) handshake(ctx context.Context, carrier net.Conn) (net.Listener,
 
 	typ, id, payload, err := readFrame(carrier)
 	if err != nil {
+		// Report a preamble write failure that ended the read, not the timeout it caused.
+		select {
+		case preambleErr = <-sent:
+			joined = true
+			if preambleErr != nil {
+				return nil, nil, fmt.Errorf("revln: send preamble: %w", preambleErr)
+			}
+		default:
+		}
 		return nil, nil, fmt.Errorf("revln: read listen request: %w", err)
 	}
 	if err := checkFrame(typ, id, payload); err != nil {
@@ -400,9 +422,11 @@ func (s *Server) handshake(ctx context.Context, carrier net.Conn) (net.Listener,
 }
 
 // announceVersion sends this box's preamble to a consumer of another version, so it can
-// report both versions, and then gives up on the session. That consumer may be writing a
-// request this version cannot parse; a bounded amount is discarded meanwhile so a carrier
-// with no buffering still lets it reach its own preamble read.
+// report both versions, and then gives up on the session. That consumer may still be
+// writing a request this version cannot parse, and only reads the preamble once it has
+// finished. Input is therefore discarded, without parsing, until the consumer closes the
+// carrier or a bound is reached; returning earlier could let the carrier's owner close it
+// under a write the consumer has not finished. The handshake deadline bounds the wait.
 func announceVersion(carrier net.Conn) {
 	drained := make(chan struct{})
 	go func() {
@@ -410,7 +434,6 @@ func announceVersion(carrier net.Conn) {
 		_, _ = io.CopyN(io.Discard, carrier, frameHdrLen+maxFrame)
 	}()
 	_ = writePreamble(carrier)
-	_ = carrier.SetReadDeadline(time.Now())
 	<-drained
 }
 

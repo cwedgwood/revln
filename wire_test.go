@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -171,28 +172,30 @@ func TestConsumerRefusesV3Box(t *testing.T) {
 
 // TestBoxRefusesV3Consumer: a v4 box meeting a v3 consumer still sends its own preamble,
 // so the older consumer can report the version it met, and Serve reports the mismatch.
+// The fake consumer behaves like the v3 code: preamble, frame header and payload as three
+// writes, then the preamble read, then close. The box's owner closes the carrier as soon
+// as Serve returns, so the box must not return before the consumer has finished.
 func TestBoxRefusesV3Consumer(t *testing.T) {
 	carriers(t, func(t *testing.T, consumer, box net.Conn) {
 		srv := &Server{Listen: LoopbackPolicy(0, 0), HandshakeTimeout: 5 * time.Second}
 		served := make(chan error, 1)
 		go func() { served <- srv.Serve(t.Context(), box); box.Close() }()
 
-		// A v3 consumer writes its preamble and ListenRequest (v3 layout: no window byte)
-		// before it reads anything.
-		v3Request := []byte{frameListenRequest, 0, 0, 0, 0, 0, 0, 0, 0x17,
-			0, 0, 0, 0, 0x10, 0x00, 0x03, 't', 'c', 'p', 0x00, 0x0b,
-			'1', '2', '7', '.', '0', '.', '0', '.', '1', ':', '0'}
+		v3Payload := []byte{0, 0, 0, 0, 0x10, 0x00, 0x03, 't', 'c', 'p', 0x00, 0x0b,
+			'1', '2', '7', '.', '0', '.', '0', '.', '1', ':', '0'} // no window byte
+		v3Header := []byte{frameListenRequest, 0, 0, 0, 0, 0, 0, 0, byte(len(v3Payload))}
 		_ = consumer.SetDeadline(time.Now().Add(2 * time.Second))
-		if _, err := consumer.Write(v3Preamble); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := consumer.Write(v3Request); err != nil {
-			t.Fatalf("v3 consumer could not finish its request: %v", err)
+		for _, chunk := range [][]byte{v3Preamble, v3Header, v3Payload} {
+			time.Sleep(10 * time.Millisecond) // let the box run ahead of each write
+			if _, err := consumer.Write(chunk); err != nil {
+				t.Fatalf("v3 consumer could not finish its request: %v", err)
+			}
 		}
 		got := make([]byte, preambleLen)
 		if _, err := io.ReadFull(consumer, got); err != nil || !bytes.Equal(got, goldenPreamble) {
 			t.Fatalf("box answered a v3 consumer with %x, %v; want its v4 preamble %x", got, err, goldenPreamble)
 		}
+		consumer.Close()
 		err := serveResultWithin(t, served, 2*time.Second)
 		if ve, ok := errors.AsType[*VersionError](err); !ok || ve.Local != 4 || ve.Remote != 3 {
 			t.Fatalf("Serve against a v3 consumer = %v, want *VersionError{Local: 4, Remote: 3}", err)
@@ -244,5 +247,108 @@ func TestPolicyErrorWithoutValidCodeIsInternal(t *testing.T) {
 		if !ok || le.Code != CodeInternal || le.Message != "refused" {
 			t.Errorf("policy code %d: Listen = %v, want *ListenError{Code: CodeInternal, Message: \"refused\"}", code, err)
 		}
+	}
+}
+
+// TestOpeningWriteFailureIsReportedPromptly: when a side cannot send its opening, it
+// says so at once instead of waiting out the handshake deadline in a read that the
+// peer will never satisfy.
+func TestOpeningWriteFailureIsReportedPromptly(t *testing.T) {
+	t.Run("consumer", func(t *testing.T) {
+		consumer, box := tcpCarrier(t)
+		defer box.Close()
+		if err := consumer.(*net.TCPConn).CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err := Listen(t.Context(), consumer, "tcp", "127.0.0.1:0", ListenOptions{HandshakeTimeout: 5 * time.Second})
+		if err == nil || !strings.Contains(err.Error(), "send preamble") || time.Since(start) > 2*time.Second {
+			t.Fatalf("Listen with a closed write half = %v after %v, want a prompt send failure", err, time.Since(start))
+		}
+	})
+	t.Run("box", func(t *testing.T) {
+		consumer, box := tcpCarrier(t)
+		defer consumer.Close()
+		defer box.Close()
+		if err := box.(*net.TCPConn).CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		srv := &Server{Listen: LoopbackPolicy(0, 0), HandshakeTimeout: 5 * time.Second}
+		served := make(chan error, 1)
+		go func() { served <- srv.Serve(t.Context(), box) }()
+		if err := writePreamble(consumer); err != nil {
+			t.Fatal(err)
+		}
+		err := serveResultWithin(t, served, 2*time.Second)
+		if err == nil || !strings.Contains(err.Error(), "send preamble") {
+			t.Fatalf("Serve with a closed write half = %v, want the send failure", err)
+		}
+	})
+}
+
+// TestWrongMagicIsRecognisedFromSixBytes: a peer is identified as not revln by its first
+// six bytes, without waiting for a version it will never send.
+func TestWrongMagicIsRecognisedFromSixBytes(t *testing.T) {
+	carriers(t, func(t *testing.T, consumer, box net.Conn) {
+		go func() {
+			_, _ = io.ReadFull(box, make([]byte, 6))
+			_, _ = box.Write([]byte("HTTP/1"))
+		}()
+		_, err := Listen(t.Context(), consumer, "tcp", "127.0.0.1:0", ListenOptions{HandshakeTimeout: 5 * time.Second})
+		if !errors.Is(err, ErrNotRevln) {
+			t.Fatalf("Listen against six non-revln bytes = %v, want ErrNotRevln", err)
+		}
+	})
+}
+
+// pausedCancelConn delays applying an expired deadline, the one a cancellation callback
+// sets, until released, recording the last deadline actually applied.
+type pausedCancelConn struct {
+	net.Conn
+	entered, release, applied chan struct{}
+	last                      atomic.Pointer[time.Time]
+}
+
+func (c *pausedCancelConn) SetDeadline(t time.Time) error {
+	if !t.IsZero() && !t.After(time.Now()) {
+		close(c.entered)
+		<-c.release
+		defer close(c.applied)
+	}
+	c.last.Store(&t)
+	return c.Conn.SetDeadline(t)
+}
+
+// TestServeCancellationDoesNotLeakADeadline: Serve restores the caller's carrier to no
+// deadline even when its cancellation callback was still running as the handshake ended.
+func TestServeCancellationDoesNotLeakADeadline(t *testing.T) {
+	consumerEnd, boxEnd := net.Pipe()
+	defer consumerEnd.Close()
+	defer boxEnd.Close()
+	box := &pausedCancelConn{Conn: boxEnd, entered: make(chan struct{}), release: make(chan struct{}), applied: make(chan struct{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	srv := &Server{Listen: LoopbackPolicy(0, 0), HandshakeTimeout: 5 * time.Second}
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ctx, box) }()
+
+	// Cancel, hold the callback, and let the handshake end on its own: a v3 consumer
+	// reads the box preamble and goes away.
+	if _, err := consumerEnd.Write(v3Preamble); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	<-box.entered
+	if _, err := io.ReadFull(consumerEnd, make([]byte, preambleLen)); err != nil {
+		t.Fatal(err)
+	}
+	consumerEnd.Close()
+	time.Sleep(50 * time.Millisecond) // Serve would return here if it did not wait
+	close(box.release)
+	<-box.applied
+	if err := serveResultWithin(t, served, 2*time.Second); err == nil {
+		t.Fatal("Serve after cancellation returned nil")
+	}
+	if last := box.last.Load(); last == nil || !last.IsZero() {
+		t.Fatalf("carrier left with deadline %v after Serve returned, want none", last)
 	}
 }

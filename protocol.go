@@ -167,11 +167,16 @@ func writePreamble(w io.Writer) error {
 // ErrNotRevln; a wrong version is a *VersionError.
 func readPreamble(r io.Reader) error {
 	var b [preambleLen]byte
-	if _, err := io.ReadFull(r, b[:]); err != nil {
+	// The magic is checked before waiting for the version, so a peer that is not revln
+	// is identified by its first six bytes alone.
+	if _, err := io.ReadFull(r, b[:len(protoMagic)]); err != nil {
 		return err
 	}
 	if string(b[:len(protoMagic)]) != protoMagic {
 		return ErrNotRevln
+	}
+	if _, err := io.ReadFull(r, b[len(protoMagic):]); err != nil {
+		return err
 	}
 	if v := binary.BigEndian.Uint16(b[len(protoMagic):]); v != ProtocolVersion {
 		return &VersionError{Local: ProtocolVersion, Remote: v}
