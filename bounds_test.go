@@ -542,13 +542,13 @@ func TestBoxAbortsFlowControlViolation(t *testing.T) {
 	if err := writePreamble(consumer); err != nil {
 		t.Fatalf("writePreamble: %v", err)
 	}
+	if err := readPreamble(consumer); err != nil {
+		t.Fatalf("readPreamble: %v", err)
+	}
 	cw := newChanWriter(consumer)
 	rq := &listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:0"}
 	if err := cw.writeFrame(frameListenRequest, controlConnID, rq.encode()); err != nil {
 		t.Fatalf("send request: %v", err)
-	}
-	if err := readPreamble(consumer); err != nil {
-		t.Fatalf("readPreamble: %v", err)
 	}
 	typ, _, payload, err := readFrame(consumer)
 	if err != nil || typ != frameListenResponse {

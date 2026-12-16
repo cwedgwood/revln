@@ -126,6 +126,9 @@ func fakeBoxListen(t *testing.T, opts ListenOptions, respond func(*listenRequest
 	if err := readPreamble(peer.br); err != nil {
 		t.Fatalf("box read consumer preamble: %v", err)
 	}
+	if err := writePreamble(boxEnd); err != nil {
+		t.Fatalf("box write preamble: %v", err)
+	}
 	typ, _, payload, err := peer.recv()
 	if err != nil {
 		t.Fatalf("box read listen request: %v", err)
@@ -136,9 +139,6 @@ func fakeBoxListen(t *testing.T, opts ListenOptions, respond func(*listenRequest
 	rq, err := decodeListenRequest(payload)
 	if err != nil {
 		t.Fatalf("decode listen request: %v", err)
-	}
-	if err := writePreamble(boxEnd); err != nil {
-		t.Fatalf("box write preamble: %v", err)
 	}
 	if err := peer.send(frameListenResponse, controlConnID, respond(rq)); err != nil {
 		t.Fatalf("box send listen response: %v", err)
@@ -685,11 +685,11 @@ func fakeConsumerServe(t *testing.T, srv *Server, rq *listenRequest) (*rawPeer, 
 	if err := writePreamble(consumerEnd); err != nil {
 		t.Fatalf("consumer write preamble: %v", err)
 	}
-	if err := peer.send(frameListenRequest, controlConnID, rq.encode()); err != nil {
-		t.Fatalf("consumer send listen request: %v", err)
-	}
 	if err := readPreamble(peer.br); err != nil {
 		t.Fatalf("consumer read box preamble: %v", err)
+	}
+	if err := peer.send(frameListenRequest, controlConnID, rq.encode()); err != nil {
+		t.Fatalf("consumer send listen request: %v", err)
 	}
 	typ, _, payload, err := peer.recv()
 	if err != nil {

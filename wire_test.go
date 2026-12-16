@@ -149,25 +149,65 @@ func carriers(t *testing.T, run func(t *testing.T, consumer, box net.Conn)) {
 // naming both versions, not a generic handshake, timeout or EOF failure. Like the real v3
 // box, the fake one answers a mismatch with its preamble without reading the request.
 func TestConsumerRefusesV3Box(t *testing.T) {
-	carriers(t, func(t *testing.T, consumer, box net.Conn) {
-		go func() {
-			if _, err := io.ReadFull(box, make([]byte, preambleLen)); err == nil {
-				_, _ = box.Write(v3Preamble)
-			}
-		}()
-		start := time.Now()
-		_, err := Listen(t.Context(), consumer, "tcp", "127.0.0.1:0", ListenOptions{HandshakeTimeout: 5 * time.Second})
-		ve, ok := errors.AsType[*VersionError](err)
-		if !ok || ve.Local != 4 || ve.Remote != 3 {
-			t.Fatalf("Listen against a v3 box = %v, want *VersionError{Local: 4, Remote: 3}", err)
-		}
-		if !strings.Contains(err.Error(), "local v4, remote v3") {
-			t.Fatalf("error %q does not name both versions", err)
-		}
-		if d := time.Since(start); d > 2*time.Second {
-			t.Fatalf("mismatch took %v to surface; it must not wait for the handshake deadline", d)
-		}
-	})
+	v3Refusal := []byte{frameListenResponse, 0, 0, 0, 0, 0, 0, 0, 7, byte(CodeInternal), 0, 0, 0, 0, 0, 0}
+	for _, tc := range []struct {
+		name  string
+		reply func(box net.Conn)
+	}{
+		{"preamble only", func(box net.Conn) { _, _ = box.Write(v3Preamble) }},
+		// A v3 box also sends its refusal and closes at once, possibly before the
+		// consumer has read anything; the preamble already delivered must be decoded.
+		{"refuses and closes", func(box net.Conn) {
+			_, _ = box.Write(v3Preamble)
+			_, _ = box.Write(v3Refusal)
+			box.Close()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			carriers(t, func(t *testing.T, consumer, box net.Conn) {
+				// The consumer is slow to read and its later writes lag: anything it
+				// sends after its preamble reaches a box that has already closed.
+				consumer = &laggingConn{Conn: consumer}
+				go func() {
+					if _, err := io.ReadFull(box, make([]byte, preambleLen)); err == nil {
+						tc.reply(box)
+					}
+				}()
+				start := time.Now()
+				_, err := Listen(t.Context(), consumer, "tcp", "127.0.0.1:0", ListenOptions{HandshakeTimeout: 5 * time.Second})
+				ve, ok := errors.AsType[*VersionError](err)
+				if !ok || ve.Local != 4 || ve.Remote != 3 {
+					t.Fatalf("Listen against a v3 box = %v, want *VersionError{Local: 4, Remote: 3}", err)
+				}
+				if !strings.Contains(err.Error(), "local v4, remote v3") {
+					t.Fatalf("error %q does not name both versions", err)
+				}
+				if d := time.Since(start); d > 2*time.Second {
+					t.Fatalf("mismatch took %v to surface; it must not wait for the handshake deadline", d)
+				}
+			})
+		})
+	}
+}
+
+// laggingConn delays its first Read, and every Write after the first.
+type laggingConn struct {
+	net.Conn
+	reads, writes int
+}
+
+func (c *laggingConn) Read(p []byte) (int, error) {
+	if c.reads++; c.reads == 1 {
+		time.Sleep(100 * time.Millisecond)
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *laggingConn) Write(p []byte) (int, error) {
+	if c.writes++; c.writes > 1 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	return c.Conn.Write(p)
 }
 
 // TestBoxRefusesV3Consumer: a v4 box meeting a v3 consumer still sends its own preamble,
@@ -203,8 +243,8 @@ func TestBoxRefusesV3Consumer(t *testing.T) {
 	})
 }
 
-// TestBoxPreambleDoesNotWaitForRequest: pipelining the ListenRequest is optional, so a
-// consumer may read the box preamble before it sends the request.
+// TestBoxPreambleDoesNotWaitForRequest: the box sends its preamble as soon as it has
+// validated the consumer's, because the consumer sends its request only after reading it.
 func TestBoxPreambleDoesNotWaitForRequest(t *testing.T) {
 	carriers(t, func(t *testing.T, consumer, box net.Conn) {
 		srv := &Server{Listen: LoopbackPolicy(0, 0), HandshakeTimeout: 5 * time.Second}
@@ -291,8 +331,8 @@ func TestOpeningWriteFailureIsReportedPromptly(t *testing.T) {
 func TestWrongMagicIsRecognisedFromSixBytes(t *testing.T) {
 	carriers(t, func(t *testing.T, consumer, box net.Conn) {
 		go func() {
-			_, _ = io.ReadFull(box, make([]byte, 6))
-			_, _ = box.Write([]byte("HTTP/1"))
+			_, _ = io.ReadFull(box, make([]byte, preambleLen))
+			_, _ = box.Write([]byte("HTTP/1")) // six bytes, then silence
 		}()
 		_, err := Listen(t.Context(), consumer, "tcp", "127.0.0.1:0", ListenOptions{HandshakeTimeout: 5 * time.Second})
 		if !errors.Is(err, ErrNotRevln) {

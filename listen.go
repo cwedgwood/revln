@@ -295,14 +295,21 @@ func Listen(ctx context.Context, carrier net.Conn, network, address string, opts
 	return l, nil
 }
 
-// clientHandshake runs the native exchange: send preamble + ListenRequest, read the
-// peer's preamble + ListenResponse. It returns the successful response (which carries
-// the ACTUAL bound network/address, already validated and resolved) or a typed error.
+// clientHandshake runs the native exchange in lockstep: send our preamble, read and
+// validate the box's, then send the ListenRequest and read the ListenResponse. It returns
+// the successful response (which carries the ACTUAL bound network/address, already
+// validated and resolved) or a typed error.
 //
-// The opening is written while the peer's preamble is read, so a box that answers a
-// version mismatch without reading our request is still heard over a carrier with no
-// buffering, such as net.Pipe.
+// The request waits for the box preamble (PROTOCOL.md §2), so a box of another version
+// is identified before it is sent anything it cannot parse, and no step ever needs to
+// read and write at once: the exchange works over a carrier with no buffering.
 func clientHandshake(br *bufio.Reader, w net.Conn, network, address string, opts ListenOptions) (*listenResponse, error) {
+	if err := writePreamble(w); err != nil {
+		return nil, fmt.Errorf("revln: send preamble: %w", err)
+	}
+	if err := readPreamble(br); err != nil {
+		return nil, fmt.Errorf("revln: read peer preamble: %w", err)
+	}
 	rq := &listenRequest{
 		Network: network, Address: address, Once: opts.Once,
 		ReceiveWindowMiB: receiveWindowMiB(opts.ReceiveWindowMiB),
@@ -310,37 +317,8 @@ func clientHandshake(br *bufio.Reader, w net.Conn, network, address string, opts
 	if secs := int64(opts.TTL / time.Second); secs > 0 {
 		rq.TTLSeconds = uint32(min(secs, int64(^uint32(0))))
 	}
-	sent := make(chan error, 1)
-	go func() {
-		err := writePreamble(w)
-		if err != nil {
-			err = fmt.Errorf("revln: send preamble: %w", err)
-		} else if err = newChanWriter(w).writeFrame(frameListenRequest, controlConnID, rq.encode()); err != nil {
-			err = fmt.Errorf("revln: send listen request: %w", err)
-		}
-		sent <- err
-		if err != nil {
-			_ = w.SetReadDeadline(time.Now()) // wake the preamble read: nothing will follow
-		}
-	}()
-	if err := readPreamble(br); err != nil {
-		// A decoded verdict (wrong version, not revln) is the most useful error: a
-		// mismatched box may never read the request still being written. Otherwise
-		// prefer a write failure that ended the read over the read timeout it caused.
-		var werr error
-		select {
-		case werr = <-sent:
-		default:
-			_ = w.SetDeadline(time.Now())
-			<-sent
-		}
-		if _, verdict := errors.AsType[*VersionError](err); werr != nil && !verdict && !errors.Is(err, ErrNotRevln) {
-			return nil, werr
-		}
-		return nil, fmt.Errorf("revln: read peer preamble: %w", err)
-	}
-	if err := <-sent; err != nil {
-		return nil, err
+	if err := newChanWriter(w).writeFrame(frameListenRequest, controlConnID, rq.encode()); err != nil {
+		return nil, fmt.Errorf("revln: send listen request: %w", err)
 	}
 	typ, id, payload, err := readFrame(br)
 	if err != nil {

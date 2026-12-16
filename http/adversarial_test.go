@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cwedgwood/revln"
 	revhttp "github.com/cwedgwood/revln/http"
 )
 
@@ -225,24 +226,70 @@ func TestRejectedUpgradeBodyIsNotDrainedPastDiagnosticLimit(t *testing.T) {
 	}
 }
 
-// TestUpgradeKeepsBufferedPostUpgradeBytes: the header bound must not cost us the bytes
-// the box already sent after its 101. They are buffered in the same reader and have to
-// reach the native handshake intact.
+// TestUpgradeKeepsBufferedPostUpgradeBytes: the header bound must not cost us bytes that
+// arrive with the 101. They are buffered in the same reader and have to reach the native
+// handshake intact. A hand-rolled box sends its revln preamble in the same write as the
+// 101, so it is certainly buffered by the time the 101 has been parsed.
 func TestUpgradeKeepsBufferedPostUpgradeBytes(t *testing.T) {
-	endpoint, _ := boxServer(t, defaultBoxServer(), revhttp.HandlerOptions{}, nil)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	boxDone := make(chan error, 1)
+	go func() {
+		boxDone <- func() error {
+			c, err := ln.Accept()
+			if err != nil {
+				return err
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+			br := bufio.NewReader(c)
+			for {
+				line, err := br.ReadString('\n')
+				if err != nil {
+					return err
+				}
+				if line == "\r\n" {
+					break
+				}
+			}
+			if _, err := io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\n"+
+				"Upgrade: "+revhttp.UpgradeProtocol+"\r\nConnection: Upgrade\r\n\r\n"+
+				"REVLN\x00\x00\x04"); err != nil {
+				return err
+			}
+			// Consumer preamble, then the ListenRequest frame header and payload.
+			if _, err := io.ReadFull(br, make([]byte, 8)); err != nil {
+				return err
+			}
+			hdr := make([]byte, 9)
+			if _, err := io.ReadFull(br, hdr); err != nil {
+				return err
+			}
+			if _, err := io.ReadFull(br, make([]byte, int(hdr[5])<<24|int(hdr[6])<<16|int(hdr[7])<<8|int(hdr[8]))); err != nil {
+				return err
+			}
+			// ListenResponse: OK, 8 MiB window, no message, bound "tcp" "127.0.0.1:4242".
+			payload := append([]byte{0, 8, 0, 0, 0, 3, 't', 'c', 'p', 0, 14}, "127.0.0.1:4242"...)
+			frame := append([]byte{0x09, 0, 0, 0, 0, 0, 0, 0, byte(len(payload))}, payload...)
+			_, err = c.Write(frame)
+			return err // closing the carrier now ends the session
+		}()
+	}()
 
-	// The box pipelines its preamble and ListenResponse immediately behind the 101, so a
-	// successful Listen here IS the assertion: any byte lost at the boundary would make
-	// the native handshake fail or mis-frame.
-	for range 8 {
-		l, err := revhttp.Listen(t.Context(), endpoint, "tcp", "127.0.0.1:0", revhttp.ListenOptions{})
-		if err != nil {
-			t.Fatalf("Listen: %v", err)
-		}
-		if l.Addr() == nil || l.Addr().String() == "" {
-			t.Fatal("no bound address after the upgrade")
-		}
-		l.Close()
+	l, err := revhttp.Listen(t.Context(), "http://"+ln.Addr().String()+revhttp.DefaultPath, "tcp", "127.0.0.1:0",
+		revhttp.ListenOptions{Session: revln.ListenOptions{CloseLinger: -1}})
+	if err != nil {
+		t.Fatalf("Listen with the box preamble buffered behind the 101: %v", err)
+	}
+	if got := l.Addr().String(); got != "127.0.0.1:4242" {
+		t.Fatalf("bound address %q, want the box's 127.0.0.1:4242", got)
+	}
+	l.Close()
+	if err := <-boxDone; err != nil {
+		t.Fatalf("hand-rolled box: %v", err)
 	}
 }
 

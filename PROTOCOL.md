@@ -51,13 +51,13 @@ magic    = "REVLN\x00"            (0x52 0x45 0x56 0x4C 0x4E 0x00)
 version  = 4
 ```
 
-- The consumer **MUST** send its preamble first and **MAY** pipeline the ListenRequest
-  frame immediately after it, without waiting.
+- The consumer **MUST** send its preamble first.
 - The box **MUST** read and validate the consumer's preamble before sending its own, and
-  **MUST** then send its own without waiting for the ListenRequest.
-- A carrier may provide no buffering at all. Each peer **MUST** therefore be able to
-  read the other's preamble while its own opening bytes are still being written; neither
-  may require the other to read first.
+  **MUST** then send its own without waiting for anything further.
+- The consumer **MUST NOT** send the ListenRequest until it has read and validated the
+  box's preamble. A box of another version is thereby identified before it is sent
+  anything it cannot parse, and because each step waits only for the one before it,
+  the exchange needs no buffering in the carrier.
 - A peer whose first 6 bytes are not `magic` **MUST** be rejected as "not revln"; the
   receiver **MUST NOT** attempt to parse further bytes as frames.
 - A `version` other than 4 **MUST** cause the handshake to fail. The box **SHOULD**

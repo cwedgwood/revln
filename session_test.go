@@ -114,10 +114,10 @@ func TestAcceptSurfacesProtocolViolation(t *testing.T) {
 				if err := readPreamble(box); err != nil {
 					return
 				}
+				_ = writePreamble(box)
 				if _, _, _, err := readFrame(box); err != nil {
 					return
 				}
-				_ = writePreamble(box)
 				cw := newChanWriter(box)
 				rs := &listenResponse{Code: CodeOK, ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:1"}
 				if err := cw.writeFrame(frameListenResponse, controlConnID, rs.encode()); err != nil {
