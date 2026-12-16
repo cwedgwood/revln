@@ -84,8 +84,8 @@ type ListenOptions struct {
 	// 0 selects DefaultHandshakeTimeout.
 	HandshakeTimeout time.Duration
 
-	// Session configures the revln session that runs over the upgraded connection (TTL,
-	// Once, CloseLinger, Backlog, DrainTimeout). See revln.ListenOptions.
+	// Session configures the revln session that runs over the upgraded connection.
+	// See [revln.ListenOptions].
 	Session revln.ListenOptions
 }
 

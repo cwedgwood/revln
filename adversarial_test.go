@@ -459,7 +459,7 @@ func TestStopSendingUsesCloseReadAndDeadline(t *testing.T) {
 	defer a.Close()
 	defer b.Close()
 	socket := &closeReadRecordingConn{Conn: a}
-	bc := newBoxConn(1, socket, nil, nil, func(error) {})
+	bc := newBoxConn(1, socket, nil, nil, sessionWindows(0, 0), func(error) {})
 
 	bc.recvStopSending()
 
@@ -508,8 +508,10 @@ func (dummyAddr) String() string  { return "test" }
 // TestBoxRetainedBytesIncludeTheBlockedSocketWrite: the per-connection hard cap is on
 // RETAINED bytes, not on queue length. A blocked socket write must not let the
 // connection hold a chunk outside the accounting and admit another full window behind
-// it — the published bound is 2*maxConnBuf and it has to be true.
+// it — the published bound is twice the receive window.
 func TestBoxRetainedBytesIncludeTheBlockedSocketWrite(t *testing.T) {
+	const recvMiB = 3
+	const hardCap = 2 * recvMiB * mib
 	sock := newBlockedConn()
 	sink := &countingWriter{}
 	cw := newChanWriter(sink)
@@ -517,12 +519,14 @@ func TestBoxRetainedBytesIncludeTheBlockedSocketWrite(t *testing.T) {
 	ctl := newCtlWriter(cw, func(err error) { fatalErr.CompareAndSwap(nil, &err) })
 	defer ctl.stop()
 
-	bc := newBoxConn(1, sock, cw, ctl, func(err error) { fatalErr.CompareAndSwap(nil, &err) })
+	bc := newBoxConn(1, sock, cw, ctl, sessionWindows(recvMiB, 8), func(err error) {
+		fatalErr.CompareAndSwap(nil, &err)
+	})
 	writerDone := make(chan struct{})
 	go func() { defer close(writerDone); bc.writer() }()
 
 	// Park the writer inside a socket write.
-	bc.put(make([]byte, maxConnBuf))
+	bc.put(make([]byte, recvMiB*mib))
 	waitFor(t, 5*time.Second, "writer to block in a socket write", func() bool {
 		in, _ := sock.held()
 		return in > 0
@@ -532,9 +536,9 @@ func TestBoxRetainedBytesIncludeTheBlockedSocketWrite(t *testing.T) {
 	}
 
 	// Exactly reach the hard cap. The chunk inside the blocked write still counts, so this
-	// tops the connection up to 2*maxConnBuf and no further.
+	// tops the connection up to the hard cap and no further.
 	bc.mu.Lock()
-	room := maxConnBuf*2 - bc.retainedLocked()
+	room := hardCap - bc.retainedLocked()
 	bc.mu.Unlock()
 	bc.put(make([]byte, room))
 
@@ -542,8 +546,8 @@ func TestBoxRetainedBytesIncludeTheBlockedSocketWrite(t *testing.T) {
 	retained := bc.retainedLocked()
 	wasReset := bc.reset
 	bc.mu.Unlock()
-	if retained != maxConnBuf*2 {
-		t.Fatalf("retained %d bytes at the cap, want exactly %d", retained, maxConnBuf*2)
+	if retained != hardCap {
+		t.Fatalf("retained %d bytes at the cap, want exactly %d", retained, hardCap)
 	}
 	if wasReset {
 		t.Fatal("the connection was reset at exactly the cap, which is within spec")
@@ -562,8 +566,8 @@ func TestBoxRetainedBytesIncludeTheBlockedSocketWrite(t *testing.T) {
 	bc.mu.Lock()
 	retained = bc.retainedLocked()
 	bc.mu.Unlock()
-	if retained > maxConnBuf*2 {
-		t.Fatalf("retained %d bytes after the violation, above the %d hard cap", retained, maxConnBuf*2)
+	if retained > hardCap {
+		t.Fatalf("retained %d bytes after the violation, above the %d hard cap", retained, hardCap)
 	}
 	waitFor(t, 5*time.Second, "a Reset frame to be emitted", func() bool {
 		return sink.frames(frameReset) > 0
@@ -641,7 +645,7 @@ func TestConsumerSendQueueIncludesTheInFlightChunk(t *testing.T) {
 	// The box never reads, so the sender parks inside a carrier write with a chunk in
 	// hand. Writing a full window on top must block rather than be accepted.
 	inner := c.(*conn)
-	go func() { _, _ = c.Write(make([]byte, maxConnBuf)) }()
+	go func() { _, _ = c.Write(make([]byte, maxSendQueue)) }()
 	waitFor(t, 5*time.Second, "the sender to take a chunk into a carrier write", func() bool {
 		inner.mu.Lock()
 		defer inner.mu.Unlock()
@@ -649,15 +653,15 @@ func TestConsumerSendQueueIncludesTheInFlightChunk(t *testing.T) {
 	})
 
 	_ = c.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-	n, err := c.Write(make([]byte, maxConnBuf))
+	n, err := c.Write(make([]byte, maxSendQueue))
 	if !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("Write with a full outbound account = (%d, %v), want os.ErrDeadlineExceeded", n, err)
 	}
 	inner.mu.Lock()
 	queued := inner.queuedLocked()
 	inner.mu.Unlock()
-	if queued > maxConnBuf {
-		t.Fatalf("outbound account is %d bytes, above the %d cap", queued, maxConnBuf)
+	if queued > maxSendQueue {
+		t.Fatalf("outbound account is %d bytes, above the %d cap", queued, maxSendQueue)
 	}
 }
 
@@ -1138,13 +1142,11 @@ func TestCheckFrameRejectsInvalidUTF8Text(t *testing.T) {
 	}
 }
 
-// TestDecodeListenRequestIgnoresReservedFlagBits: reserved flag bits are the ONE
-// forward-compatible slot the version defines — senders zero them, receivers ignore
-// them. Rejecting them would close the extension point; misreading them would change
-// semantics.
+// TestDecodeListenRequestIgnoresReservedFlagBits checks that the remaining reserved
+// bits do not affect either Once or the credit offer.
 func TestDecodeListenRequestIgnoresReservedFlagBits(t *testing.T) {
 	payload := (&listenRequest{Network: "tcp", Address: "127.0.0.1:0", Once: true}).encode()
-	payload[4] |= 0xFE // every reserved bit set, Once left alone
+	payload[4] |= 0xC0 // bits 6–7 are still reserved
 	rq, err := decodeListenRequest(payload)
 	if err != nil {
 		t.Fatalf("decodeListenRequest rejected reserved flag bits: %v", err)
@@ -1152,7 +1154,7 @@ func TestDecodeListenRequestIgnoresReservedFlagBits(t *testing.T) {
 	if !rq.Once {
 		t.Fatal("the Once flag was lost")
 	}
-	if rq.Network != "tcp" || rq.Address != "127.0.0.1:0" {
+	if rq.Network != "tcp" || rq.Address != "127.0.0.1:0" || rq.ReceiveWindowMiB != 0 {
 		t.Fatalf("fields changed: %+v", rq)
 	}
 }

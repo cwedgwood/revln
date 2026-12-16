@@ -117,6 +117,11 @@ type Server struct {
 	// stalled consumer. 0 selects DefaultHandshakeTimeout.
 	HandshakeTimeout time.Duration
 
+	// ReceiveWindowMiB is the per-connection receive credit offered to the consumer.
+	// 0 selects DefaultReceiveWindowMiB; explicit values must be in 1..16.
+	// Sessions without window negotiation use 1 MiB regardless of this setting.
+	ReceiveWindowMiB int
+
 	// Logf is an optional logger; nil discards. Messages already begin with "revln:".
 	Logf func(string, ...any)
 }
@@ -132,7 +137,7 @@ func (s *Server) Validate() error {
 	if s.HandshakeTimeout < 0 {
 		return fmt.Errorf("revln: Server.HandshakeTimeout must not be negative (got %s)", s.HandshakeTimeout)
 	}
-	return nil
+	return validateReceiveWindowMiB(s.ReceiveWindowMiB)
 }
 
 // Safe defaults applied to a zero Server field.
@@ -355,6 +360,9 @@ func (s *Server) handshake(ctx context.Context, carrier net.Conn) (net.Listener,
 		Network: boundNet,
 		Address: boundAddr,
 	}
+	if rq.ReceiveWindowMiB != 0 {
+		rs.ReceiveWindowMiB = cmp.Or(s.ReceiveWindowMiB, DefaultReceiveWindowMiB)
+	}
 	if err := writePreamble(carrier); err != nil {
 		ln.Close()
 		return nil, nil, fmt.Errorf("revln: send preamble: %w", err)
@@ -439,6 +447,7 @@ func safeText(s string, max int) string {
 // consumer stalls backpressures only ITSELF — its window closes and its own writes/pump
 // block — without head-of-line-blocking the other connections on the shared carrier.
 func (s *Server) session(parent context.Context, carrier net.Conn, ln net.Listener, rq *listenRequest, ttl time.Duration) error {
+	windows := sessionWindows(cmp.Or(s.ReceiveWindowMiB, DefaultReceiveWindowMiB), rq.ReceiveWindowMiB)
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
@@ -622,7 +631,7 @@ func (s *Server) session(parent context.Context, carrier net.Conn, ln net.Listen
 				return
 			}
 			id := nextConnectionID(&nextID)
-			bc := newBoxConn(id, c, cw, ctl, func(err error) { setFatal(err); cancel() })
+			bc := newBoxConn(id, c, cw, ctl, windows, func(err error) { setFatal(err); cancel() })
 			if !reg(bc) {
 				// Tearing down, the listener already released, a wrap-collision, or the
 				// MaxConns ceiling: drop this connection (its peer sees a closed connection)

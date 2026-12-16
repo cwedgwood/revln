@@ -28,13 +28,14 @@ import (
 // The socket is fully closed only once BOTH the pump and the writer have finished (or on
 // abrupt teardown / reset).
 type boxConn struct {
-	id    uint32
-	c     net.Conn
-	cw    *chanWriter     // shared carrier to the consumer
-	ctl   *ctlWriter      // control frames that may be raised from the read loop
-	fatal func(err error) // tear the whole session down on a shared-carrier write failure
-	mu    sync.Mutex
-	cnd   *sync.Cond
+	id      uint32
+	c       net.Conn
+	cw      *chanWriter     // shared carrier to the consumer
+	ctl     *ctlWriter      // control frames that may be raised from the read loop
+	fatal   func(err error) // tear the whole session down on a shared-carrier write failure
+	mu      sync.Mutex
+	cnd     *sync.Cond
+	windows creditWindows
 
 	// receive side (consumer -> box -> socket)
 	buf         []byte
@@ -48,7 +49,7 @@ type boxConn struct {
 	closed      bool   // abrupt teardown: stop now
 
 	// send side (socket -> box -> consumer)
-	sendWindow int // the consumer's advertised receive window; starts at maxConnBuf
+	sendWindow int // remaining credit, initially the consumer's receive window
 }
 
 // boxWriteChunk bounds how many bytes leave the accounted receive buffer for a single
@@ -57,8 +58,8 @@ type boxConn struct {
 // the per-connection cap rather than making room for another full window behind them.
 const boxWriteChunk = 64 << 10
 
-func newBoxConn(id uint32, c net.Conn, cw *chanWriter, ctl *ctlWriter, fatal func(error)) *boxConn {
-	b := &boxConn{id: id, c: c, cw: cw, ctl: ctl, fatal: fatal, sendWindow: maxConnBuf}
+func newBoxConn(id uint32, c net.Conn, cw *chanWriter, ctl *ctlWriter, windows creditWindows, fatal func(error)) *boxConn {
+	b := &boxConn{id: id, c: c, cw: cw, ctl: ctl, windows: windows, fatal: fatal, sendWindow: windows.send}
 	b.cnd = sync.NewCond(&b.mu)
 	return b
 }
@@ -69,10 +70,8 @@ func (b *boxConn) carrierFailed(err error) {
 	b.fatal(fmt.Errorf("revln: carrier write on conn %d: %w", b.id, err))
 }
 
-// put queues inbound (consumer->box) bytes for the writer. It NEVER blocks: flow control
-// grants at most maxConnBuf, so a CONFORMING consumer keeps the retained bytes within
-// maxConnBuf; a violation is caught by a hard cap of 2*maxConnBuf (one window of slack
-// for in-flight credit races) -> abort, rather than growing memory without bound.
+// put queues inbound (consumer->box) bytes without blocking. The hard cap is twice our
+// receive window, leaving one window of slack for in-flight credit races.
 //
 // The cap counts EVERY byte this connection is still holding: the queue plus whatever
 // the writer has taken out of it for a socket write that has not returned. Counting only
@@ -87,7 +86,7 @@ func (b *boxConn) put(p []byte) {
 		b.mu.Unlock() // closed / already FIN'd / reset / no writer to drain -> drop
 		return
 	}
-	if b.retainedLocked()+len(p) > maxConnBuf*2 {
+	if b.retainedLocked()+len(p) > 2*b.windows.recv {
 		b.mu.Unlock()
 		b.abort() // flow-control violation -> abort rather than allocate without bound
 		return
@@ -258,7 +257,7 @@ func (b *boxConn) creditBack(n int) {
 	b.mu.Lock()
 	b.pendingCred += n
 	credit := 0
-	if b.pendingCred*2 >= maxConnBuf || len(b.buf) == 0 {
+	if b.pendingCred*2 >= b.windows.recv || len(b.buf) == 0 {
 		credit = b.pendingCred
 		b.pendingCred = 0
 	}
@@ -359,18 +358,10 @@ func (b *boxConn) linger0() {
 	}
 }
 
-// windowUpdate grows the consumer's advertised send window and wakes the pump. Clamp the
-// wire credit FIRST (before the int conversion, so a malformed >MaxInt32 value can't
-// overflow to a negative window on 32-bit builds), then clamp the running total.
+// windowUpdate restores credit up to the consumer's receive window and wakes the pump.
 func (b *boxConn) windowUpdate(credit uint32) {
-	if credit > maxConnBuf {
-		credit = maxConnBuf
-	}
 	b.mu.Lock()
-	b.sendWindow += int(credit)
-	if b.sendWindow > maxConnBuf {
-		b.sendWindow = maxConnBuf
-	}
+	b.sendWindow = addCredit(b.sendWindow, b.windows.send, credit)
 	b.cnd.Broadcast()
 	b.mu.Unlock()
 }

@@ -51,7 +51,7 @@ type conn struct {
 	wclosed    bool // local CloseWrite/Close: Write returns net.ErrClosed
 	sendStop   bool // full Close: the sender must emit StopSending (read-half close) before Fin
 	peerNoRead bool // peer sent StopSending: our Write returns ErrBrokenPipe, obuf is moot
-	sendWindow int  // bytes the peer can currently accept (flow control); starts at maxConnBuf
+	sendWindow int  // remaining credit, initially the peer's receive window
 	senderDone bool // the sender goroutine has exited
 	delivered  bool // box sent frameAck: our outbound bytes + FIN reached the box-side peer
 	wDeadline  time.Time
@@ -84,16 +84,13 @@ func newConn(l *Listener, id uint32, raddr string) *conn {
 			addr = peerAddr{network: l.network, address: raddr}
 		}
 	}
-	c := &conn{l: l, id: id, raddr: addr, sendWindow: maxConnBuf}
+	c := &conn{l: l, id: id, raddr: addr, sendWindow: l.windows.send}
 	c.cnd = sync.NewCond(&c.mu)
 	return c
 }
 
-// feed appends inbound bytes for this connID. It NEVER blocks: flow control grants at
-// most maxConnBuf of credit, so a CONFORMING peer keeps c.buf within maxConnBuf. A peer
-// that violates its window is caught by a hard cap of 2*maxConnBuf (one window of slack
-// to absorb in-flight credit races) -> local reset, so a buggy or hostile box cannot
-// make us allocate without limit.
+// feed appends inbound bytes without blocking. The hard cap is twice our receive
+// window, leaving one window of slack for in-flight credit races.
 func (c *conn) feed(b []byte) {
 	if len(b) == 0 {
 		return
@@ -103,7 +100,7 @@ func (c *conn) feed(b []byte) {
 		c.mu.Unlock() // closed/reset read side, or peer sending after its own FIN — drop
 		return
 	}
-	if len(c.buf)+len(b) > maxConnBuf*2 {
+	if len(c.buf)+len(b) > 2*c.l.windows.recv {
 		// Flow-control violation: the peer sent more than its window. Abort this conn
 		// rather than grow memory unbounded.
 		c.mu.Unlock()
@@ -183,19 +180,10 @@ func (c *conn) localReset() {
 	c.reap()
 }
 
-// windowUpdate grows our send window by credit bytes and wakes the sender. A conforming
-// peer never grants beyond maxConnBuf; clamp the wire value FIRST (before the int
-// conversion, so a malformed >MaxInt32 credit can't overflow to a negative window on
-// 32-bit builds), then clamp the running total.
+// windowUpdate restores credit up to the peer's receive window and wakes the sender.
 func (c *conn) windowUpdate(credit uint32) {
-	if credit > maxConnBuf {
-		credit = maxConnBuf
-	}
 	c.mu.Lock()
-	c.sendWindow += int(credit)
-	if c.sendWindow > maxConnBuf {
-		c.sendWindow = maxConnBuf
-	}
+	c.sendWindow = addCredit(c.sendWindow, c.l.windows.send, credit)
 	c.cnd.Broadcast()
 	c.mu.Unlock()
 }
@@ -366,10 +354,9 @@ func (c *conn) Read(p []byte) (int, error) {
 // (-> ErrBrokenPipe), a reset (-> ErrReset), or a session teardown does. A write
 // deadline bounds the enqueue and is non-fatal.
 //
-// The queue is capped at maxConnBuf INCLUDING the chunk currently inside a carrier
-// write, so the outbound memory this connection can hold is exactly one window and not
-// two: if the peer's window is closed and the queue fills, Write blocks — TCP-like
-// backpressure.
+// The queue is capped at maxSendQueue INCLUDING the chunk currently inside a carrier
+// write, regardless of the negotiated credit: if the peer's window is closed and
+// the queue fills, Write blocks — TCP-like backpressure.
 func (c *conn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -378,7 +365,7 @@ func (c *conn) Write(p []byte) (int, error) {
 	}
 	written := 0
 	for len(p) > 0 {
-		for c.queuedLocked() >= maxConnBuf && c.writeErrLocked() == nil && !c.wDeadlinePassed() {
+		for c.queuedLocked() >= maxSendQueue && c.writeErrLocked() == nil && !c.wDeadlinePassed() {
 			c.cnd.Wait()
 		}
 		if err := c.writeErrLocked(); err != nil {
@@ -387,7 +374,7 @@ func (c *conn) Write(p []byte) (int, error) {
 		if c.wDeadlinePassed() {
 			return written, os.ErrDeadlineExceeded
 		}
-		space := maxConnBuf - c.queuedLocked()
+		space := maxSendQueue - c.queuedLocked()
 		take := min(len(p), space)
 		c.obuf = append(c.obuf, p[:take]...)
 		written += take
@@ -521,7 +508,7 @@ func (c *conn) sender() {
 			// Read-side flow control: replenish the peer's send window. Coalesce: grant
 			// once we've freed >= half a window, or whenever the receive buffer drains empty
 			// (so a stalled peer sender always gets its credit back and we never deadlock).
-			if c.pendingCred > 0 && (c.pendingCred*2 >= maxConnBuf || len(c.buf) == 0) {
+			if c.pendingCred > 0 && (c.pendingCred*2 >= c.l.windows.recv || len(c.buf) == 0) {
 				credit := c.pendingCred
 				c.pendingCred = 0
 				c.mu.Unlock()

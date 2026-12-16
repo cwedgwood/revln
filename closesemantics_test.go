@@ -103,15 +103,7 @@ func TestCloseWriteThenCloseNoSpuriousTimeout(t *testing.T) {
 // must all observe the SAME result — a concurrent second Close must not return a stale
 // nil (false "delivered") while the first is still lingering.
 func TestConcurrentCloseConsistent(t *testing.T) {
-	r := startRelay(t, relayOpts{Listen: ListenOptions{CloseLinger: 400 * time.Millisecond}})
-	l := r.L
-	defer l.Close()
-
-	c, br := r.accept1(t)
-	defer br.Close() // br never reads → the flush times out
-
-	go func() { _, _ = c.Write(make([]byte, 4<<20)) }()
-	time.Sleep(100 * time.Millisecond)
+	_, c := stalledSocketRelay(t, 400*time.Millisecond)
 
 	const n = 4
 	errs := make(chan error, n)

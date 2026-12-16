@@ -68,6 +68,11 @@ type ListenOptions struct {
 	// to force a hard stop for applications that may abandon accepted conns. Must not be
 	// negative.
 	DrainTimeout time.Duration
+
+	// ReceiveWindowMiB is the per-connection receive credit offered to the box.
+	// 0 selects DefaultReceiveWindowMiB; explicit values must be in 1..16.
+	// Sessions without window negotiation use 1 MiB regardless of this setting.
+	ReceiveWindowMiB int
 }
 
 // Defaults applied to a zero ListenOptions field.
@@ -99,7 +104,7 @@ func (o *ListenOptions) validate() error {
 	if o.DrainTimeout < 0 {
 		return fmt.Errorf("revln: ListenOptions.DrainTimeout must not be negative (got %s)", o.DrainTimeout)
 	}
-	return nil
+	return validateReceiveWindowMiB(o.ReceiveWindowMiB)
 }
 
 func (o *ListenOptions) backlog() int { return cmp.Or(o.Backlog, DefaultBacklog) }
@@ -277,6 +282,7 @@ func Listen(ctx context.Context, carrier net.Conn, network, address string, opts
 		network:     rs.Network,
 		address:     rs.Address,
 		addr:        rs.addr,
+		windows:     sessionWindows(cmp.Or(opts.ReceiveWindowMiB, DefaultReceiveWindowMiB), rs.ReceiveWindowMiB),
 		conns:       map[uint32]*conn{},
 		accepted:    map[uint32]*conn{},
 		backlogMax:  opts.backlog(),
@@ -296,7 +302,10 @@ func clientHandshake(br *bufio.Reader, w net.Conn, network, address string, opts
 	if err := writePreamble(w); err != nil {
 		return nil, fmt.Errorf("revln: send preamble: %w", err)
 	}
-	rq := &listenRequest{Network: network, Address: address, Once: opts.Once}
+	rq := &listenRequest{
+		Network: network, Address: address, Once: opts.Once,
+		ReceiveWindowMiB: cmp.Or(opts.ReceiveWindowMiB, DefaultReceiveWindowMiB),
+	}
 	if secs := int64(opts.TTL / time.Second); secs > 0 {
 		rq.TTLSeconds = uint32(min(secs, int64(^uint32(0))))
 	}
@@ -375,6 +384,7 @@ type Listener struct {
 	cw      *chanWriter // serializes frame writes to the carrier
 	ctl     *ctlWriter  // control frames the read loop must not write inline
 	br      *bufio.Reader
+	windows creditWindows
 
 	network string   // ACTUAL bound network, from the box's ListenResponse
 	address string   // ACTUAL bound address, from the box's ListenResponse
