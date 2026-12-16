@@ -27,15 +27,15 @@ import (
 //
 // It is a constant so it cannot be mutated at run time; TestUpgradeProtocolIsVersioned
 // asserts it stays in step with revln.ProtocolVersion.
-const UpgradeProtocol = "revln/3"
+const UpgradeProtocol = "revln/4"
 
 // Compile-time guard, both directions: bumping revln.ProtocolVersion without bumping the
 // token above would silently let two incompatible versions negotiate a successful
 // upgrade. A typed-constant subtraction that goes out of range is a compile error, so
-// these two lines pin the version to exactly 3.
+// these two lines pin the version to exactly 4.
 const (
-	_ = uint8(revln.ProtocolVersion - 3) // fails to compile if ProtocolVersion < 3
-	_ = uint8(3 - revln.ProtocolVersion) // fails to compile if ProtocolVersion > 3
+	_ = uint8(revln.ProtocolVersion - 4) // fails to compile if ProtocolVersion < 4
+	_ = uint8(4 - revln.ProtocolVersion) // fails to compile if ProtocolVersion > 4
 )
 
 // DefaultPath is the conventional mount point for the box handler. It is only a

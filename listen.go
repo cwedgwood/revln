@@ -69,9 +69,9 @@ type ListenOptions struct {
 	// negative.
 	DrainTimeout time.Duration
 
-	// ReceiveWindowMiB is the per-connection receive credit offered to the box.
+	// ReceiveWindowMiB is the per-connection receive window this consumer advertises:
+	// how much each accepted connection lets the box send before waiting for credit.
 	// 0 selects DefaultReceiveWindowMiB; explicit values must be in 1..16.
-	// Sessions without window negotiation use 1 MiB regardless of this setting.
 	ReceiveWindowMiB int
 }
 
@@ -282,7 +282,7 @@ func Listen(ctx context.Context, carrier net.Conn, network, address string, opts
 		network:     rs.Network,
 		address:     rs.Address,
 		addr:        rs.addr,
-		windows:     sessionWindows(cmp.Or(opts.ReceiveWindowMiB, DefaultReceiveWindowMiB), rs.ReceiveWindowMiB),
+		windows:     sessionWindows(receiveWindowMiB(opts.ReceiveWindowMiB), rs.ReceiveWindowMiB),
 		conns:       map[uint32]*conn{},
 		accepted:    map[uint32]*conn{},
 		backlogMax:  opts.backlog(),
@@ -304,7 +304,7 @@ func clientHandshake(br *bufio.Reader, w net.Conn, network, address string, opts
 	}
 	rq := &listenRequest{
 		Network: network, Address: address, Once: opts.Once,
-		ReceiveWindowMiB: cmp.Or(opts.ReceiveWindowMiB, DefaultReceiveWindowMiB),
+		ReceiveWindowMiB: receiveWindowMiB(opts.ReceiveWindowMiB),
 	}
 	if secs := int64(opts.TTL / time.Second); secs > 0 {
 		rq.TTLSeconds = uint32(min(secs, int64(^uint32(0))))

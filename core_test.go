@@ -620,16 +620,16 @@ func TestServerRejectsMalformedListenRequest(t *testing.T) {
 	}{
 		{"truncated request", frameListenRequest, controlConnID, []byte{0, 0}},
 		{"oversized network", frameListenRequest, controlConnID, func() []byte {
-			b := make([]byte, 5)
+			b := []byte{0, 0, 0, 0, 0, DefaultReceiveWindowMiB}
 			b = append(b, 0xff, 0xff) // claims a 65535-byte network
 			return append(b, bytes.Repeat([]byte("t"), 200)...)
 		}()},
-		{"trailing bytes", frameListenRequest, controlConnID, append((&listenRequest{Network: "tcp", Address: "127.0.0.1:0"}).encode(), 'x')},
+		{"trailing bytes", frameListenRequest, controlConnID, append((&listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:0"}).encode(), 'x')},
 		{"wrong first frame", frameData, 1, []byte("hello")},
-		{"control frame on data id", frameListenRequest, 7, (&listenRequest{Network: "tcp", Address: "127.0.0.1:0"}).encode()},
+		{"control frame on data id", frameListenRequest, 7, (&listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:0"}).encode()},
 		{"data frame on control id", frameData, controlConnID, []byte("x")},
 		{"unknown frame type", 0x7f, controlConnID, nil},
-		{"empty network", frameListenRequest, controlConnID, (&listenRequest{Network: "", Address: "127.0.0.1:0"}).encode()},
+		{"empty network", frameListenRequest, controlConnID, (&listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "", Address: "127.0.0.1:0"}).encode()},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -193,7 +193,7 @@ func TestHandshakeResponseBounded(t *testing.T) {
 		_ = writePreamble(box)
 		cw := newChanWriter(box)
 		// A ListenResponse whose address field claims 65535 bytes but is truncated.
-		p := []byte{byte(CodeOK)}
+		p := []byte{byte(CodeOK), DefaultReceiveWindowMiB}
 		p = append(p, 0, 0) // empty message
 		p = append(p, 0, 3, 't', 'c', 'p')
 		p = append(p, 0xff, 0xff) // absurd address length

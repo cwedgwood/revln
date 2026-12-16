@@ -355,7 +355,7 @@ func (c *conn) Read(p []byte) (int, error) {
 // deadline bounds the enqueue and is non-fatal.
 //
 // The queue is capped at maxSendQueue INCLUDING the chunk currently inside a carrier
-// write, regardless of the negotiated credit: if the peer's window is closed and
+// write, regardless of the advertised windows: if the peer's window is closed and
 // the queue fills, Write blocks — TCP-like backpressure.
 func (c *conn) Write(p []byte) (int, error) {
 	c.mu.Lock()

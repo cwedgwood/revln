@@ -117,9 +117,9 @@ type Server struct {
 	// stalled consumer. 0 selects DefaultHandshakeTimeout.
 	HandshakeTimeout time.Duration
 
-	// ReceiveWindowMiB is the per-connection receive credit offered to the consumer.
+	// ReceiveWindowMiB is the per-connection receive window this box advertises: how
+	// much each relayed connection lets the consumer send before waiting for credit.
 	// 0 selects DefaultReceiveWindowMiB; explicit values must be in 1..16.
-	// Sessions without window negotiation use 1 MiB regardless of this setting.
 	ReceiveWindowMiB int
 
 	// Logf is an optional logger; nil discards. Messages already begin with "revln:".
@@ -356,12 +356,10 @@ func (s *Server) handshake(ctx context.Context, carrier net.Conn) (net.Listener,
 		return nil, nil, fmt.Errorf("revln: bound listener address is not representable: %w", err)
 	}
 	rs := &listenResponse{
-		Code:    CodeOK,
-		Network: boundNet,
-		Address: boundAddr,
-	}
-	if rq.ReceiveWindowMiB != 0 {
-		rs.ReceiveWindowMiB = cmp.Or(s.ReceiveWindowMiB, DefaultReceiveWindowMiB)
+		Code:             CodeOK,
+		ReceiveWindowMiB: receiveWindowMiB(s.ReceiveWindowMiB),
+		Network:          boundNet,
+		Address:          boundAddr,
 	}
 	if err := writePreamble(carrier); err != nil {
 		ln.Close()
@@ -447,7 +445,7 @@ func safeText(s string, max int) string {
 // consumer stalls backpressures only ITSELF — its window closes and its own writes/pump
 // block — without head-of-line-blocking the other connections on the shared carrier.
 func (s *Server) session(parent context.Context, carrier net.Conn, ln net.Listener, rq *listenRequest, ttl time.Duration) error {
-	windows := sessionWindows(cmp.Or(s.ReceiveWindowMiB, DefaultReceiveWindowMiB), rq.ReceiveWindowMiB)
+	windows := sessionWindows(receiveWindowMiB(s.ReceiveWindowMiB), rq.ReceiveWindowMiB)
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 

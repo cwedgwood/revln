@@ -17,64 +17,67 @@ import (
 	"time"
 )
 
-func TestCreditWireCompatibility(t *testing.T) {
+// TestCreditWindowsAreAsymmetric: each side receives within its OWN advertised window and
+// sends within the PEER's, independently for every connection.
+func TestCreditWindowsAreAsymmetric(t *testing.T) {
 	const consumerMiB, boxMiB = 3, 5
-	for _, negotiated := range []bool{false, true} {
-		t.Run(fmt.Sprintf("negotiated=%t", negotiated), func(t *testing.T) {
-			consumerWindow, boxWindow := mib, mib
-			if negotiated {
-				consumerWindow, boxWindow = consumerMiB*mib, boxMiB*mib
+	t.Run("consumer", func(t *testing.T) {
+		opts := ListenOptions{ReceiveWindowMiB: consumerMiB, CloseLinger: -1}
+		l, peer, err := fakeBoxListen(t, opts, func(rq *listenRequest) []byte {
+			if rq.ReceiveWindowMiB != consumerMiB {
+				t.Errorf("consumer advertised %d MiB, want %d", rq.ReceiveWindowMiB, consumerMiB)
 			}
-			t.Run("consumer", func(t *testing.T) {
-				opts := ListenOptions{ReceiveWindowMiB: consumerMiB, CloseLinger: -1}
-				l, peer, err := fakeBoxListen(t, opts, func(rq *listenRequest) []byte {
-					if rq.ReceiveWindowMiB != consumerMiB {
-						t.Errorf("consumer offer = %d MiB, want %d", rq.ReceiveWindowMiB, consumerMiB)
-					}
-					p := okResponse(rq)
-					if negotiated {
-						p = append(p, boxMiB)
-					}
-					return p // an older box ignores the offer and returns no additional byte
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				peer.mustSend(frameAccept, 1, nil)
-				app, err := l.Accept()
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer app.Close()
-				exerciseCredit(t, peer, app, 1, consumerWindow, boxWindow)
-			})
-
-			t.Run("box", func(t *testing.T) {
-				gate := &gatedListener{conns: make(chan net.Conn, 1), closed: make(chan struct{})}
-				srv := &Server{
-					Listen: func(context.Context, string, string) (net.Listener, error) {
-						return gate, nil
-					},
-					ReceiveWindowMiB: boxMiB,
-				}
-				rq := &listenRequest{Network: "tcp", Address: "127.0.0.1:0"} // older consumer: no offer
-				wantOffer := 0
-				if negotiated {
-					rq.ReceiveWindowMiB = consumerMiB
-					wantOffer = boxMiB
-				}
-				peer, rs, _ := fakeConsumerServe(t, srv, rq)
-				if rs.Code != CodeOK || rs.ReceiveWindowMiB != wantOffer {
-					t.Fatalf("unexpected box response: %+v; want OK with offer %d", rs, wantOffer)
-				}
-				app, socket := net.Pipe()
-				defer app.Close()
-				defer socket.Close()
-				gate.conns <- socket
-				id, _ := peer.expect(frameAccept, 5*time.Second)
-				exerciseCredit(t, peer, app, id, boxWindow, consumerWindow)
-			})
+			return (&listenResponse{Code: CodeOK, ReceiveWindowMiB: boxMiB, Network: "tcp", Address: "127.0.0.1:4242"}).encode()
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer.mustSend(frameAccept, 1, nil)
+		app, err := l.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer app.Close()
+		exerciseCredit(t, peer, app, 1, consumerMiB*mib, boxMiB*mib)
+	})
+
+	t.Run("box", func(t *testing.T) {
+		gate := &gatedListener{conns: make(chan net.Conn, 1), closed: make(chan struct{})}
+		srv := &Server{
+			Listen: func(context.Context, string, string) (net.Listener, error) {
+				return gate, nil
+			},
+			ReceiveWindowMiB: boxMiB,
+		}
+		rq := &listenRequest{Network: "tcp", Address: "127.0.0.1:0", ReceiveWindowMiB: consumerMiB}
+		peer, rs, _ := fakeConsumerServe(t, srv, rq)
+		if rs.Code != CodeOK || rs.ReceiveWindowMiB != boxMiB {
+			t.Fatalf("unexpected box response: %+v; want OK advertising %d MiB", rs, boxMiB)
+		}
+		app, socket := net.Pipe()
+		defer app.Close()
+		defer socket.Close()
+		gate.conns <- socket
+		id, _ := peer.expect(frameAccept, 5*time.Second)
+		exerciseCredit(t, peer, app, id, boxMiB*mib, consumerMiB*mib)
+	})
+}
+
+// TestZeroReceiveWindowAdvertisesDefault: the zero configuration is not sent as zero.
+func TestZeroReceiveWindowAdvertisesDefault(t *testing.T) {
+	_, _, err := fakeBoxListen(t, ListenOptions{CloseLinger: -1}, func(rq *listenRequest) []byte {
+		if rq.ReceiveWindowMiB != DefaultReceiveWindowMiB {
+			t.Errorf("consumer advertised %d MiB, want the %d MiB default", rq.ReceiveWindowMiB, DefaultReceiveWindowMiB)
+		}
+		return okResponse(rq)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{Listen: LoopbackPolicy(0, 0)}
+	_, rs, _ := fakeConsumerServe(t, srv, &listenRequest{Network: "tcp", Address: "127.0.0.1:0", ReceiveWindowMiB: 1})
+	if rs.Code != CodeOK || rs.ReceiveWindowMiB != DefaultReceiveWindowMiB {
+		t.Fatalf("box response %+v; want OK advertising the %d MiB default", rs, DefaultReceiveWindowMiB)
 	}
 }
 
@@ -279,45 +282,5 @@ func propagateCreditTraffic(ctx context.Context, dst, src net.Conn, delay time.D
 		if _, err := dst.Write(c.data); err != nil {
 			return
 		}
-	}
-}
-func TestCreditAdvertisementBounds(t *testing.T) {
-	for _, n := range []byte{0, 1, 16, 17, 31} {
-		q := rqBytes()
-		q[4] = n << 1
-		rq, err := decodeListenRequest(q)
-		if n > 16 {
-			if !errors.Is(err, ErrProtocol) {
-				t.Errorf("request credit %d: got %v, want ErrProtocol", n, err)
-			}
-		} else if err != nil || rq.ReceiveWindowMiB != int(n) {
-			t.Errorf("request credit %d: decoded %+v, %v", n, rq, err)
-		}
-	}
-	for _, testcase := range []struct {
-		name string
-		code ErrorCode
-		tail []byte
-		ok   bool
-	}{
-		{"min", CodeOK, []byte{1}, true},
-		{"max", CodeOK, []byte{16}, true},
-		{"zero", CodeOK, []byte{0}, false},
-		{"too large", CodeOK, []byte{17}, false},
-		{"max byte", CodeOK, []byte{255}, false},
-		{"trailing garbage", CodeOK, []byte{8, 0}, false},
-		{"refusal with offer", CodeDenied, []byte{8}, false},
-	} {
-		t.Run(testcase.name, func(t *testing.T) {
-			p := (&listenResponse{Code: testcase.code, Network: "tcp", Address: "127.0.0.1:1"}).encode()
-			rs, err := decodeListenResponse(append(p, testcase.tail...))
-			if testcase.ok {
-				if err != nil || rs.ReceiveWindowMiB != int(testcase.tail[0]) {
-					t.Fatalf("decoded %+v, %v", rs, err)
-				}
-			} else if !errors.Is(err, ErrProtocol) {
-				t.Fatalf("decode = %v, want ErrProtocol", err)
-			}
-		})
 	}
 }

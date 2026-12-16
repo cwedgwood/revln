@@ -155,7 +155,7 @@ func fakeBoxListen(t *testing.T, opts ListenOptions, respond func(*listenRequest
 
 // okResponse is the ordinary successful handshake answer.
 func okResponse(*listenRequest) []byte {
-	return (&listenResponse{Code: CodeOK, Network: "tcp", Address: "127.0.0.1:4242"}).encode()
+	return (&listenResponse{Code: CodeOK, ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:4242"}).encode()
 }
 
 // --- 1. the demultiplexer must never write to the carrier it reads ------------
@@ -459,7 +459,7 @@ func TestStopSendingUsesCloseReadAndDeadline(t *testing.T) {
 	defer a.Close()
 	defer b.Close()
 	socket := &closeReadRecordingConn{Conn: a}
-	bc := newBoxConn(1, socket, nil, nil, sessionWindows(0, 0), func(error) {})
+	bc := newBoxConn(1, socket, nil, nil, sessionWindows(1, 1), func(error) {})
 
 	bc.recvStopSending()
 
@@ -722,7 +722,7 @@ func serveResultWithin(t *testing.T, served <-chan error, within time.Duration) 
 // use and no CloseSession had ever arrived.
 func TestServeAbruptEOFWithOpenListenerIsAnError(t *testing.T) {
 	srv := &Server{Listen: LoopbackPolicy(0, 0), MaxTTL: time.Minute}
-	peer, rs, served := fakeConsumerServe(t, srv, &listenRequest{Network: "tcp", Address: "127.0.0.1:0"})
+	peer, rs, served := fakeConsumerServe(t, srv, &listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:0"})
 	if rs.Code != CodeOK {
 		t.Fatalf("listen refused: %v", rs.Code)
 	}
@@ -744,7 +744,7 @@ func TestServeAbruptEOFWithOpenListenerIsAnError(t *testing.T) {
 // Losing the carrier here aborts a live connection, which is emphatically not clean.
 func TestServeAbruptEOFWithLiveConnIsAnError(t *testing.T) {
 	srv := &Server{Listen: LoopbackPolicy(0, 0), MaxTTL: time.Minute}
-	peer, rs, served := fakeConsumerServe(t, srv, &listenRequest{Network: "tcp", Address: "127.0.0.1:0"})
+	peer, rs, served := fakeConsumerServe(t, srv, &listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:0"})
 	if rs.Code != CodeOK {
 		t.Fatalf("listen refused: %v", rs.Code)
 	}
@@ -770,7 +770,7 @@ func TestServeAbruptEOFWithLiveConnIsAnError(t *testing.T) {
 // the ONLY shape that does.
 func TestServeCleanCloseSessionReturnsNil(t *testing.T) {
 	srv := &Server{Listen: LoopbackPolicy(0, 0), MaxTTL: time.Minute}
-	peer, rs, served := fakeConsumerServe(t, srv, &listenRequest{Network: "tcp", Address: "127.0.0.1:0"})
+	peer, rs, served := fakeConsumerServe(t, srv, &listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:0"})
 	if rs.Code != CodeOK {
 		t.Fatalf("listen refused: %v", rs.Code)
 	}
@@ -789,7 +789,7 @@ func TestServeCleanCloseSessionReturnsNil(t *testing.T) {
 
 func TestServeCloseSessionWithoutReadingAckIsAbrupt(t *testing.T) {
 	srv := &Server{Listen: LoopbackPolicy(0, 0), MaxTTL: time.Minute}
-	peer, rs, served := fakeConsumerServe(t, srv, &listenRequest{Network: "tcp", Address: "127.0.0.1:0"})
+	peer, rs, served := fakeConsumerServe(t, srv, &listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:0"})
 	if rs.Code != CodeOK {
 		t.Fatalf("listen refused: %v", rs.Code)
 	}
@@ -968,31 +968,31 @@ func TestConsumerRejectsMalformedListenResponses(t *testing.T) {
 		want    error
 	}{
 		{"undefined result code", raw(&listenResponse{Code: ErrorCode(200), Message: "?"}), ErrProtocol},
-		{"success with no network", raw(&listenResponse{Code: CodeOK, Address: "127.0.0.1:1"}), ErrProtocol},
-		{"success with no address", raw(&listenResponse{Code: CodeOK, Network: "tcp"}), ErrProtocol},
-		{"success with a malformed tcp address", raw(&listenResponse{Code: CodeOK, Network: "tcp", Address: "not-an-address"}), ErrProtocol},
-		{"success with a non-numeric port", raw(&listenResponse{Code: CodeOK, Network: "tcp", Address: "127.0.0.1:http"}), ErrProtocol},
-		{"success with a hostname instead of a literal", raw(&listenResponse{Code: CodeOK, Network: "tcp", Address: "example.invalid:80"}), ErrProtocol},
-		{"success with an empty unix path", raw(&listenResponse{Code: CodeOK, Network: "unix", Address: ""}), ErrProtocol},
-		{"address that is not valid UTF-8", raw(&listenResponse{Code: CodeOK, Network: "tcp", Address: "127.0.0.1:1\xff\xfe"}), nil},
+		{"success with no network", raw(&listenResponse{Code: CodeOK, ReceiveWindowMiB: DefaultReceiveWindowMiB, Address: "127.0.0.1:1"}), ErrProtocol},
+		{"success with no address", raw(&listenResponse{Code: CodeOK, ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp"}), ErrProtocol},
+		{"success with a malformed tcp address", raw(&listenResponse{Code: CodeOK, ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "not-an-address"}), ErrProtocol},
+		{"success with a non-numeric port", raw(&listenResponse{Code: CodeOK, ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:http"}), ErrProtocol},
+		{"success with a hostname instead of a literal", raw(&listenResponse{Code: CodeOK, ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "example.invalid:80"}), ErrProtocol},
+		{"success with an empty unix path", raw(&listenResponse{Code: CodeOK, ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "unix", Address: ""}), ErrProtocol},
+		{"address that is not valid UTF-8", raw(&listenResponse{Code: CodeOK, ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:1\xff\xfe"}), nil},
 		{"message that is not valid UTF-8", raw(&listenResponse{Code: CodeDenied, Message: "\xff\xfe"}), nil},
-		{"network that is not valid UTF-8", raw(&listenResponse{Code: CodeOK, Network: "tc\xffp", Address: "127.0.0.1:1"}), nil},
+		{"network that is not valid UTF-8", raw(&listenResponse{Code: CodeOK, ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tc\xffp", Address: "127.0.0.1:1"}), nil},
 		{"oversized network", func(*listenRequest) []byte {
-			b := []byte{byte(CodeOK)}
+			b := []byte{byte(CodeOK), DefaultReceiveWindowMiB}
 			b = appendString16(b, "")
 			b = appendString16(b, strings.Repeat("t", maxNetworkLen+1))
 			b = appendString16(b, "127.0.0.1:1")
 			return b
 		}, nil},
 		{"oversized address", func(*listenRequest) []byte {
-			b := []byte{byte(CodeOK)}
+			b := []byte{byte(CodeOK), DefaultReceiveWindowMiB}
 			b = appendString16(b, "")
 			b = appendString16(b, "tcp")
 			b = appendString16(b, strings.Repeat("1", maxAddrLen+1))
 			return b
 		}, nil},
 		{"trailing bytes", func(*listenRequest) []byte {
-			return append((&listenResponse{Code: CodeOK, Network: "tcp", Address: "127.0.0.1:1"}).encode(), 0x00)
+			return append((&listenResponse{Code: CodeOK, ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:1"}).encode(), 0x00)
 		}, nil},
 	}
 	for _, tc := range tests {
@@ -1023,7 +1023,7 @@ func TestConsumerAcceptsAWellFormedResponse(t *testing.T) {
 	} {
 		t.Run(tc.network+" "+tc.address, func(t *testing.T) {
 			l, peer, err := fakeBoxListen(t, ListenOptions{}, func(*listenRequest) []byte {
-				return (&listenResponse{Code: CodeOK, Network: tc.network, Address: tc.address}).encode()
+				return (&listenResponse{Code: CodeOK, ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: tc.network, Address: tc.address}).encode()
 			})
 			if err != nil {
 				t.Fatalf("Listen rejected a well-formed response: %v", err)
@@ -1142,11 +1142,11 @@ func TestCheckFrameRejectsInvalidUTF8Text(t *testing.T) {
 	}
 }
 
-// TestDecodeListenRequestIgnoresReservedFlagBits checks that the remaining reserved
-// bits do not affect either Once or the credit offer.
+// TestDecodeListenRequestIgnoresReservedFlagBits checks that reserved flag bits do not
+// affect Once or the receive window.
 func TestDecodeListenRequestIgnoresReservedFlagBits(t *testing.T) {
-	payload := (&listenRequest{Network: "tcp", Address: "127.0.0.1:0", Once: true}).encode()
-	payload[4] |= 0xC0 // bits 6–7 are still reserved
+	payload := (&listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:0", Once: true}).encode()
+	payload[4] |= 0xFE // bits 1–7 are reserved
 	rq, err := decodeListenRequest(payload)
 	if err != nil {
 		t.Fatalf("decodeListenRequest rejected reserved flag bits: %v", err)
@@ -1154,7 +1154,7 @@ func TestDecodeListenRequestIgnoresReservedFlagBits(t *testing.T) {
 	if !rq.Once {
 		t.Fatal("the Once flag was lost")
 	}
-	if rq.Network != "tcp" || rq.Address != "127.0.0.1:0" || rq.ReceiveWindowMiB != 0 {
+	if rq.Network != "tcp" || rq.Address != "127.0.0.1:0" || rq.ReceiveWindowMiB != DefaultReceiveWindowMiB {
 		t.Fatalf("fields changed: %+v", rq)
 	}
 }
@@ -1163,8 +1163,8 @@ func TestDecodeListenRequestIgnoresReservedFlagBits(t *testing.T) {
 // contract.
 func TestDecodeListenRequestRejectsInvalidUTF8(t *testing.T) {
 	for _, rq := range []*listenRequest{
-		{Network: "tc\xffp", Address: "127.0.0.1:0"},
-		{Network: "tcp", Address: "127.0.0.1:0\xff"},
+		{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tc\xffp", Address: "127.0.0.1:0"},
+		{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:0\xff"},
 	} {
 		if _, err := decodeListenRequest(rq.encode()); err == nil {
 			t.Fatalf("decodeListenRequest accepted invalid UTF-8 in %+v", rq)
@@ -1301,7 +1301,7 @@ func TestDuplicateAcceptForALiveConnIDIsFatal(t *testing.T) {
 // particular, must never be able to trigger a name lookup on a peer-supplied string).
 func TestListenerAddrIsStableAndParsedOnce(t *testing.T) {
 	l, peer, err := fakeBoxListen(t, ListenOptions{}, func(*listenRequest) []byte {
-		return (&listenResponse{Code: CodeOK, Network: "tcp", Address: "127.0.0.1:4242"}).encode()
+		return (&listenResponse{Code: CodeOK, ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:4242"}).encode()
 	})
 	if err != nil {
 		t.Fatalf("Listen: %v", err)

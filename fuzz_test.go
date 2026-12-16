@@ -25,7 +25,7 @@ func FuzzReadFrame(f *testing.F) {
 	f.Add([]byte{frameReset, 0, 0, 0, 1, 0, 0, 0, 1, 'x'})
 	f.Add([]byte{frameData, 0, 0, 0, 1, 0xff, 0xff, 0xff, 0xff})
 	f.Add(append([]byte{frameListenRequest, 0, 0, 0, 0, 0, 0, 0, 12},
-		(&listenRequest{Network: "tcp", Address: "1.2.3.4:5"}).encode()...))
+		(&listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "1.2.3.4:5"}).encode()...))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		r := bytes.NewReader(data)
@@ -78,8 +78,8 @@ func FuzzReadFrame(f *testing.F) {
 // FuzzDecodeListenRequest drives the consumer-controlled control payload. A decode must
 // either fail or round-trip exactly, with every field inside its declared bound.
 func FuzzDecodeListenRequest(f *testing.F) {
-	f.Add((&listenRequest{Network: "tcp", Address: "127.0.0.1:0"}).encode())
-	f.Add((&listenRequest{Network: "tcp6", Address: "[::1]:8080", TTLSeconds: 60, Once: true}).encode())
+	f.Add((&listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:0"}).encode())
+	f.Add((&listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp6", Address: "[::1]:8080", TTLSeconds: 60, Once: true}).encode())
 	f.Add([]byte{})
 	f.Add([]byte{0, 0, 0, 0, 0})
 	f.Add([]byte{0, 0, 0, 0, 1, 0xff, 0xff})
@@ -114,7 +114,7 @@ func FuzzDecodeListenRequest(f *testing.F) {
 // FuzzDecodeListenResponse drives the box-controlled control payload — the bytes a
 // consumer parses before it trusts anything.
 func FuzzDecodeListenResponse(f *testing.F) {
-	f.Add((&listenResponse{Code: CodeOK, Network: "tcp", Address: "127.0.0.1:1234"}).encode())
+	f.Add((&listenResponse{Code: CodeOK, ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:1234"}).encode())
 	f.Add((&listenResponse{Code: CodeDenied, Message: "nope"}).encode())
 	f.Add([]byte{})
 	f.Add([]byte{0})
