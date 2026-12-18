@@ -144,6 +144,15 @@ A type that wraps a byte stream without deadline support (for example a bare
 `ssh.Channel`) is not a carrier as-is; wrap it in a `net.Conn` adapter that implements
 `SetDeadline`, `SetReadDeadline` and `SetWriteDeadline` for real.
 
+When a deadline expires, a blocked `Read` or `Write` should fail with an error matching
+`os.ErrDeadlineExceeded`, as `net.Conn` specifies. revln recognises the failures its own
+teardown causes by when they happen, not by their error, so sessions still end cleanly
+over a carrier that reports expiry some other way. A handshake that times out on such a
+carrier, though, returns the carrier's own error, which `errors.Is(err,
+os.ErrDeadlineExceeded)` does not match. `github.com/coder/websocket`'s `NetConn`
+(at version 1.8.16) is one such carrier
+([coder/websocket#620](https://github.com/coder/websocket/issues/620)).
+
 ## Everything above the listener just works
 
 `Listen` returns a real `net.Listener`, so ordinary code consumes it unchanged:
