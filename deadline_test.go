@@ -405,10 +405,8 @@ func (w blockingWriter) Write(p []byte) (int, error) {
 // that window cannot record a vaguer cause first.
 func TestControlOverflowIsTheCause(t *testing.T) {
 	w := blockingWriter{release: make(chan struct{})}
-	defer close(w.release)
 	failed := make(chan error, 1)
 	c := newCtlWriter(newChanWriter(w), func(err error) { failed <- err })
-	defer c.stop()
 	for range ctlQueueDepth + 2 { // one in the blocked write, a full queue, one too many
 		c.send(frameReset, 1, nil)
 	}
@@ -420,4 +418,13 @@ func TestControlOverflowIsTheCause(t *testing.T) {
 	if err := <-refused; !errors.Is(err, ErrControlOverflow) {
 		t.Fatalf("refused frame told %v, want ErrControlOverflow", err)
 	}
+	// The write that was blocked during the overflow now fails. The overflow remains the
+	// cause, for the frames it drains and for any refused afterwards.
+	close(w.release)
+	c.wait()
+	c.sendThen(frameSessionClosed, controlConnID, nil, func(err error) { refused <- err })
+	if err := <-refused; !errors.Is(err, ErrControlOverflow) {
+		t.Fatalf("frame refused after the blocked write failed told %v, want ErrControlOverflow", err)
+	}
+	c.stop()
 }

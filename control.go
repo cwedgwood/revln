@@ -38,7 +38,7 @@ type ctlWriter struct {
 	shutdown bool // stop accepting work; a late write error is our own teardown
 	failed   bool
 	drained  bool  // the writer has stopped taking frames; nothing more may be queued
-	cause    error // the carrier write error that stopped the writer, if one did
+	cause    error // why the writer stopped taking frames, once something has; set once
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -100,10 +100,13 @@ func (c *ctlWriter) run() {
 				// the session's first recorded failure is this one, and a frame refused
 				// from now on is told why.
 				c.mu.Lock()
-				c.cause = err
+				if c.cause == nil { // an earlier overflow stays the cause
+					c.cause = err
+				}
+				cause := c.cause
 				c.mu.Unlock()
 				c.report(sessionCarrierWriteError(err))
-				c.failPending(err)
+				c.failPending(cause)
 				return
 			}
 		case <-c.done:
