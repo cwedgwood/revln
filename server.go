@@ -232,11 +232,12 @@ func (s *Server) ttlFor(requested uint32) time.Duration {
 // peer may drive this box, within whatever [Server.Listen] permits. A nil Listen policy
 // FAILS CLOSED: the request is refused with [CodeDenied] and nothing is ever bound.
 //
-// ERRORS: nil means a clean end — the consumer completed the CloseSession exchange and
-// then closed the carrier. Anything else is an error, including a carrier that simply
-// vanished while the session was still live, and a refused listen request (in which case
-// the consumer has already received the typed refusal, so this return value is for the
-// box's own logs).
+// ERRORS: nil means a clean end — the consumer sent CloseSession, every relayed
+// connection settled, and the carrier accepted the box's SessionClosed. Serve does not
+// wait for the consumer to read it or to close the carrier. Anything else is an error,
+// including a carrier that simply vanished while the session was still live, and a
+// refused listen request (in which case the consumer has already received the typed
+// refusal, so this return value is for the box's own logs).
 func (s *Server) Serve(ctx context.Context, carrier net.Conn) error {
 	if carrier == nil {
 		return errors.New("revln: Serve requires a non-nil carrier")
@@ -497,6 +498,8 @@ func (s *Server) session(parent context.Context, carrier net.Conn, ln net.Listen
 	// rather than by error type because carriers do not all report an expired deadline
 	// as os.ErrDeadlineExceeded.
 	var tearingDown atomic.Bool
+	// carrierWriteFailed ends the session for a failed carrier write or a control queue
+	// overflow, recording it as the cause unless teardown had already begun.
 	carrierWriteFailed := func(err error) {
 		if !tearingDown.Load() {
 			setFatal(err)
@@ -535,10 +538,7 @@ func (s *Server) session(parent context.Context, carrier net.Conn, ln net.Listen
 	// against a peer that is itself blocked writing to us. Everything goes through the
 	// queue instead, and the queue's goroutine shares cw with the per-connection senders
 	// so frames stay globally serialized.
-	ctl := newCtlWriter(cw, func(err error) {
-		setFatal(err)
-		cancel()
-	})
+	ctl := newCtlWriter(cw, carrierWriteFailed)
 	defer ctl.stop()
 
 	// closeListener releases the bound address without ending the session: the consumer

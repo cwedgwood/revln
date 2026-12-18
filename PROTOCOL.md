@@ -282,11 +282,11 @@ itself: the shared demultiplexer never blocks, so there is no head-of-line block
 - **`SessionClosed` (box → consumer)** — confirms a clean, fully drained session. The
   consumer may close the carrier after receiving it without turning unread terminal
   frames into a transport reset.
-- **Clean end vs. abrupt end** — a session ends CLEANLY only when the `CloseSession` /
-  `SessionClosed` exchange completed and the carrier was closed afterwards. A carrier
-  end-of-stream at any other point — with the listener still bound, or a relayed
-  connection still live — is a session FAILURE, and a box **MUST NOT** report it as a
-  clean shutdown.
+- **Clean end vs. abrupt end** — a session ends CLEANLY only once the `CloseSession` /
+  `SessionClosed` exchange has completed; either side may then close the carrier. A
+  carrier end-of-stream at any other point — with the listener still bound, or a
+  relayed connection still live — is a session FAILURE, and a box **MUST NOT** report
+  it as a clean shutdown.
 
 A consumer that has closed its listener **SHOULD** keep the carrier open until the
 connections it already handed to its application have finished, then close it. This is

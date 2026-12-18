@@ -175,6 +175,9 @@ func (c *ctlWriter) report(err error) {
 	}
 	c.failed = true
 	c.shutdown = true
+	if c.cause == nil {
+		c.cause = err // so a frame refused from now on is told why
+	}
 	c.mu.Unlock()
 	c.fail(err)
 }

@@ -390,3 +390,34 @@ func TestControlWriterReportsTheWriteFailure(t *testing.T) {
 	}
 	c.stop()
 }
+
+// blockingWriter holds every write until released, as a carrier does when the peer has
+// stopped reading.
+type blockingWriter struct{ release chan struct{} }
+
+func (w blockingWriter) Write(p []byte) (int, error) {
+	<-w.release
+	return 0, io.ErrClosedPipe
+}
+
+// TestControlOverflowIsTheCause: once the control queue overflows, a frame refused
+// afterwards is told the overflow, not a generic shutdown, so a SessionClosed refused in
+// that window cannot record a vaguer cause first.
+func TestControlOverflowIsTheCause(t *testing.T) {
+	w := blockingWriter{release: make(chan struct{})}
+	defer close(w.release)
+	failed := make(chan error, 1)
+	c := newCtlWriter(newChanWriter(w), func(err error) { failed <- err })
+	defer c.stop()
+	for range ctlQueueDepth + 2 { // one in the blocked write, a full queue, one too many
+		c.send(frameReset, 1, nil)
+	}
+	if err := <-failed; !errors.Is(err, ErrControlOverflow) {
+		t.Fatalf("reported cause = %v, want ErrControlOverflow", err)
+	}
+	refused := make(chan error, 1)
+	c.sendThen(frameSessionClosed, controlConnID, nil, func(err error) { refused <- err })
+	if err := <-refused; !errors.Is(err, ErrControlOverflow) {
+		t.Fatalf("refused frame told %v, want ErrControlOverflow", err)
+	}
+}
