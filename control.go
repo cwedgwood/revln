@@ -157,11 +157,18 @@ func (c *ctlWriter) sendThen(typ byte, connID uint32, payload []byte, then func(
 	case c.q <- ctlFrame{typ: typ, connID: connID, payload: payload, then: then}:
 		c.mu.Unlock()
 	default:
+		// Claim the overflow under the lock that found the queue full, so this frame,
+		// the session and every later frame are told the same terminal cause.
+		overflow := sessionOverflowError()
+		won := c.claimLocked(overflow)
+		cause := cmp.Or(c.cause, errSessionShuttingDown)
 		c.mu.Unlock()
-		if then != nil {
-			then(ErrControlOverflow)
+		if won {
+			c.fail(overflow)
 		}
-		c.report(sessionOverflowError(), sessionOverflowError())
+		if then != nil {
+			then(cause)
+		}
 	}
 }
 
@@ -171,15 +178,23 @@ func (c *ctlWriter) sendThen(typ byte, connID uint32, payload []byte, then func(
 // chosen in one step, so they always describe the same failure.
 func (c *ctlWriter) report(err, cause error) {
 	c.mu.Lock()
+	won := c.claimLocked(cause)
+	c.mu.Unlock()
+	if won {
+		c.fail(err)
+	}
+}
+
+// claimLocked records cause as the session's terminal failure if none has been claimed
+// and shutdown has not begun. c.mu must be held. It reports whether this call claimed it.
+func (c *ctlWriter) claimLocked(cause error) bool {
 	if c.failed || c.shutdown {
-		c.mu.Unlock()
-		return
+		return false
 	}
 	c.failed = true
 	c.shutdown = true
 	c.cause = cause
-	c.mu.Unlock()
-	c.fail(err)
+	return true
 }
 
 // stop shuts the writer down. It does not wait for queued frames: teardown must not

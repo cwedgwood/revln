@@ -439,27 +439,44 @@ func (w releaseAfter) Write([]byte) (int, error) {
 }
 
 // TestControlFailureCauseIsConsistent: a write failure and a queue overflow can race to
-// end the session. Whichever is reported, a frame refused afterwards must be told the
-// same failure.
+// end the session. Whichever is reported, every frame that was not itself written must
+// be told the same failure: the one that overflowed, those drained, and those refused
+// afterwards. Only the frame whose write failed is told its own write error.
 func TestControlFailureCauseIsConsistent(t *testing.T) {
 	for range 500 {
 		w := releaseAfter{release: make(chan struct{})}
 		failed := make(chan error, 1)
 		c := newCtlWriter(newChanWriter(w), func(err error) { failed <- err })
+		var mu sync.Mutex
+		var told []error
+		record := func(err error) { mu.Lock(); told = append(told, err); mu.Unlock() }
+		flooded := make(chan struct{})
 		go func() {
+			defer close(flooded)
 			for range ctlQueueDepth + 2 {
-				c.send(frameReset, 1, nil)
+				c.sendThen(frameReset, 1, nil, record)
 			}
 		}()
 		go close(w.release) // the blocked write fails at some point during the flood
 		reported := <-failed
+		<-flooded
 		c.wait()
-		refused := make(chan error, 1)
-		c.sendThen(frameSessionClosed, controlConnID, nil, func(err error) { refused <- err })
-		told := <-refused
-		if errors.Is(reported, ErrControlOverflow) != errors.Is(told, ErrControlOverflow) {
-			t.Fatalf("session told %v, but a refused frame told %v", reported, told)
+		c.sendThen(frameSessionClosed, controlConnID, nil, record)
+		overflow := errors.Is(reported, ErrControlOverflow)
+		mu.Lock()
+		ownWrite := 0
+		for _, err := range told {
+			switch {
+			case !overflow && errors.Is(err, ErrControlOverflow):
+				t.Fatalf("session told %v, but a frame told %v", reported, err)
+			case overflow && !errors.Is(err, ErrControlOverflow):
+				ownWrite++ // only the frame whose own write failed may differ
+				if ownWrite > 1 || !errors.Is(err, io.ErrClosedPipe) {
+					t.Fatalf("session told %v, but a frame told %v", reported, err)
+				}
+			}
 		}
+		mu.Unlock()
 		c.stop()
 	}
 }
