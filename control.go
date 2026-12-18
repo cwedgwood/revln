@@ -36,6 +36,7 @@ type ctlWriter struct {
 	mu       sync.Mutex
 	shutdown bool // stop accepting work; a late write error is our own teardown
 	failed   bool
+	drained  bool // the writer has stopped taking frames; nothing more may be queued
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -106,8 +107,12 @@ func (c *ctlWriter) run() {
 
 // failPending completes callbacks for frames the writer will never reach. Callers use
 // these callbacks for ordered lifecycle actions; silently abandoning one can strand a
-// shutdown waiter forever.
+// shutdown waiter forever. It first closes the queue to new frames, under the lock that
+// sendThen enqueues under, so no frame can arrive after the drain and be left behind.
 func (c *ctlWriter) failPending(err error) {
+	c.mu.Lock()
+	c.drained = true
+	c.mu.Unlock()
 	for {
 		select {
 		case f := <-c.q:
@@ -132,9 +137,8 @@ func (c *ctlWriter) send(typ byte, connID uint32, payload []byte) {
 // silently skipped.
 func (c *ctlWriter) sendThen(typ byte, connID uint32, payload []byte, then func(error)) {
 	c.mu.Lock()
-	down := c.shutdown
-	c.mu.Unlock()
-	if down {
+	if c.shutdown || c.drained {
+		c.mu.Unlock()
 		if then != nil {
 			then(errSessionShuttingDown)
 		}
@@ -142,7 +146,9 @@ func (c *ctlWriter) sendThen(typ byte, connID uint32, payload []byte, then func(
 	}
 	select {
 	case c.q <- ctlFrame{typ: typ, connID: connID, payload: payload, then: then}:
+		c.mu.Unlock()
 	default:
+		c.mu.Unlock()
 		if then != nil {
 			then(ErrControlOverflow)
 		}

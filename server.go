@@ -491,14 +491,14 @@ func (s *Server) session(parent context.Context, carrier net.Conn, ln net.Listen
 			fatal.CompareAndSwap(nil, new(err))
 		}
 	}
-	// stopping is set once teardown has begun. From then on Serve expires the carrier's
+	// tearingDown is set once teardown has begun. From then on Serve expires the carrier's
 	// deadlines to release its own goroutines, so a carrier read or write that fails is
 	// that teardown's doing, not a cause of the session ending. It is judged by timing
 	// rather than by error type because carriers do not all report an expired deadline
 	// as os.ErrDeadlineExceeded.
-	var stopping atomic.Bool
+	var tearingDown atomic.Bool
 	carrierWriteFailed := func(err error) {
-		if !stopping.Load() {
+		if !tearingDown.Load() {
 			setFatal(err)
 		}
 		cancel()
@@ -552,11 +552,10 @@ func (s *Server) session(parent context.Context, carrier net.Conn, ln net.Listen
 			ln.Close()
 			ctl.sendThen(frameListenerClosed, controlConnID, []byte(safeText(reason, maxResetReason)), func(err error) {
 				if err != nil {
-					// The consumer may have closed the carrier in the same instant it asked
-					// us to stop accepting; that is a normal end, not a session failure. Let
-					// the read loop classify what actually happened.
+					// The control writer records the failure and ends the session. It is
+					// never a clean end: a consumer that completes the close exchange reads
+					// ListenerClosed before SessionClosed, and closes only after that.
 					s.logf("revln: could not announce listener close: %v", err)
-					cancel()
 				}
 			})
 		})
@@ -605,7 +604,7 @@ func (s *Server) session(parent context.Context, carrier net.Conn, ln net.Listen
 			closeListener("session closing")
 			sessionCloseStarted.Store(true)
 			ctl.sendThen(frameSessionClosed, controlConnID, nil, func(err error) {
-				if err != nil && !stopping.Load() {
+				if err != nil && !tearingDown.Load() {
 					setFatal(fmt.Errorf("%w: acknowledge session close: %w", ErrSessionClosed, err))
 				}
 				// Publish the write result before cancellation. On an unbuffered carrier,
@@ -726,10 +725,10 @@ func (s *Server) session(parent context.Context, carrier net.Conn, ln net.Listen
 				// SessionClosed. An EOF at any other moment means the carrier vanished while
 				// the listener or a connection was still live — a session failure, not an
 				// orderly end, and reporting it as success would hide a crashed consumer.
-				// Any error once our own teardown has begun is that teardown releasing this
-				// read, whatever form the carrier gives it.
+				// Serve never closes the carrier, so an EOF is always the peer's doing and is
+				// classified first. Any other error once our own teardown has begun is that
+				// teardown releasing this read, whatever form the carrier gives it.
 				switch {
-				case stopping.Load():
 				case errors.Is(err, io.EOF):
 					if sessionCloseStarted.Load() {
 						// EOF guarantees any in-progress carrier write has either
@@ -743,6 +742,7 @@ func (s *Server) session(parent context.Context, carrier net.Conn, ln net.Listen
 						abrupt := fmt.Errorf("%w: carrier EOF before a clean CloseSession: %w", ErrSessionClosed, err)
 						readErr.CompareAndSwap(nil, &abrupt)
 					}
+				case tearingDown.Load():
 				case errors.Is(err, net.ErrClosed), errors.Is(err, os.ErrDeadlineExceeded):
 					// Serve does not own the carrier, so an external Close or deadline while
 					// the session is live is an abrupt session failure and must remain
@@ -813,7 +813,7 @@ func (s *Server) session(parent context.Context, carrier net.Conn, ln net.Listen
 	})
 
 	<-ctx.Done()
-	stopping.Store(true)
+	tearingDown.Store(true)
 	cmu.Lock()
 	closing = true
 	for _, bc := range conns {
