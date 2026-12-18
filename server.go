@@ -731,10 +731,12 @@ func (s *Server) session(parent context.Context, carrier net.Conn, ln net.Listen
 				switch {
 				case errors.Is(err, io.EOF):
 					if sessionCloseStarted.Load() {
-						// EOF guarantees any in-progress carrier write has either
-						// completed or failed, so this wait is bounded by the writer
-						// goroutine being scheduled. A nil result proves SessionClosed
-						// reached the consumer before it closed.
+						// The peer has stopped sending, and may also have stopped reading
+						// (a half-close), leaving SessionClosed unwritable; nothing else
+						// would end the session. Expire the write deadline so that write
+						// completes or fails now. A frame the carrier has already taken is
+						// unaffected, so a nil result still means SessionClosed went out.
+						_ = carrier.SetWriteDeadline(time.Now())
 						if closeErr := <-sessionCloseResult; closeErr == nil {
 							cleanEOF.Store(true)
 						}

@@ -4,6 +4,7 @@
 package revln
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"sync"
@@ -36,7 +37,8 @@ type ctlWriter struct {
 	mu       sync.Mutex
 	shutdown bool // stop accepting work; a late write error is our own teardown
 	failed   bool
-	drained  bool // the writer has stopped taking frames; nothing more may be queued
+	drained  bool  // the writer has stopped taking frames; nothing more may be queued
+	cause    error // the carrier write error that stopped the writer, if one did
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -94,8 +96,14 @@ func (c *ctlWriter) run() {
 				f.then(err)
 			}
 			if err != nil {
-				c.failPending(err)
+				// Record the cause before anything else learns the writer has stopped, so
+				// the session's first recorded failure is this one, and a frame refused
+				// from now on is told why.
+				c.mu.Lock()
+				c.cause = err
+				c.mu.Unlock()
 				c.report(sessionCarrierWriteError(err))
+				c.failPending(err)
 				return
 			}
 		case <-c.done:
@@ -138,9 +146,10 @@ func (c *ctlWriter) send(typ byte, connID uint32, payload []byte) {
 func (c *ctlWriter) sendThen(typ byte, connID uint32, payload []byte, then func(error)) {
 	c.mu.Lock()
 	if c.shutdown || c.drained {
+		refused := cmp.Or(c.cause, errSessionShuttingDown)
 		c.mu.Unlock()
 		if then != nil {
-			then(errSessionShuttingDown)
+			then(refused)
 		}
 		return
 	}

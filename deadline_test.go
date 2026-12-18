@@ -325,3 +325,68 @@ func TestControlCallbackAlwaysRuns(t *testing.T) {
 		})
 	}
 }
+
+// eofAfter passes the first n bytes read through and then reports EOF, as a carrier does
+// once the peer has shut down its sending side. Writes pass through untouched.
+type eofAfter struct {
+	net.Conn
+	n int
+}
+
+func (c *eofAfter) Read(p []byte) (int, error) {
+	if c.n <= 0 {
+		return 0, io.EOF
+	}
+	k, err := c.Conn.Read(p[:min(len(p), c.n)])
+	c.n -= k
+	return k, err
+}
+
+// TestServeDoesNotWaitForAnUnreadSessionClosed: a consumer that sends CloseSession, then
+// shuts down its sending side and stops reading, leaves the box's acknowledgement
+// unwritable. Serve must not wait for that write indefinitely: with no TTL and a live
+// context, nothing else would end the session.
+func TestServeDoesNotWaitForAnUnreadSessionClosed(t *testing.T) {
+	consumerEnd, boxEnd := net.Pipe() // unbuffered: an unread frame blocks its writer
+	defer consumerEnd.Close()
+	peer := newRawPeer(t, consumerEnd)
+	rq := &listenRequest{ReceiveWindowMiB: DefaultReceiveWindowMiB, Network: "tcp", Address: "127.0.0.1:0"}
+	box := &eofAfter{Conn: boxEnd, n: preambleLen + frameHdrLen + len(rq.encode()) + frameHdrLen} // through CloseSession
+	srv := &Server{Listen: LoopbackPolicy(0, 0), MaxTTL: -1}
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(t.Context(), box); boxEnd.Close() }()
+	if err := writePreamble(consumerEnd); err != nil {
+		t.Fatal(err)
+	}
+	if err := readPreamble(peer.br); err != nil {
+		t.Fatal(err)
+	}
+	peer.mustSend(frameListenRequest, controlConnID, rq.encode())
+	if typ, _, _, err := peer.recv(); err != nil || typ != frameListenResponse {
+		t.Fatalf("listen response: type %#x, %v", typ, err)
+	}
+	peer.mustSend(frameCloseSession, controlConnID, nil) // and then never read again
+	err := serveResultWithin(t, served, 5*time.Second)
+	if !errors.Is(err, ErrSessionClosed) {
+		t.Fatalf("Serve = %v, want ErrSessionClosed: the consumer never took SessionClosed", err)
+	}
+}
+
+// TestControlWriterReportsTheWriteFailure: once a control write fails, the session's
+// recorded cause is that failure, and a frame refused afterwards is told the same cause
+// rather than a generic shutdown.
+func TestControlWriterReportsTheWriteFailure(t *testing.T) {
+	failed := make(chan error, 1)
+	c := newCtlWriter(newChanWriter(failingWriter{}), func(err error) { failed <- err })
+	c.send(frameReset, 1, nil)
+	c.wait()
+	if err := <-failed; !errors.Is(err, io.ErrClosedPipe) || !errors.Is(err, ErrSessionClosed) {
+		t.Fatalf("reported cause = %v, want the carrier write failure", err)
+	}
+	refused := make(chan error, 1)
+	c.sendThen(frameSessionClosed, controlConnID, nil, func(err error) { refused <- err })
+	if err := <-refused; !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("refused frame told %v, want the carrier write failure", err)
+	}
+	c.stop()
+}
