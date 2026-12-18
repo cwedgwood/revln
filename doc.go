@@ -178,6 +178,11 @@
 // restoring a zero deadline. A byte-stream type without deadline support (a bare
 // ssh.Channel, say) needs a net.Conn adapter that really implements them.
 //
+// An expired deadline should fail blocked I/O with an error matching
+// os.ErrDeadlineExceeded, as [net.Conn] specifies. Teardown does not depend on it: revln
+// recognises the failures its own teardown causes by when they happen, not by their
+// error. A handshake timeout, however, is reported with the carrier's own error.
+//
 // The subpackage [github.com/cwedgwood/revln/http] provides one ready-made carrier: a
 // standard HTTP/1.1 "101 Switching Protocols" upgrade, so the box side mounts as an
 // ordinary http.Handler behind ordinary HTTP middleware auth. It is built entirely on

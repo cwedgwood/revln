@@ -4,6 +4,7 @@
 package revln
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"sync"
@@ -36,6 +37,8 @@ type ctlWriter struct {
 	mu       sync.Mutex
 	shutdown bool // stop accepting work; a late write error is our own teardown
 	failed   bool
+	drained  bool  // the writer has stopped taking frames; nothing more may be queued
+	cause    error // why the session failed, set once with failed; refused frames are told it
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -93,12 +96,18 @@ func (c *ctlWriter) run() {
 				f.then(err)
 			}
 			if err != nil {
-				c.failPending(err)
-				c.report(sessionCarrierWriteError(err))
+				c.report(sessionCarrierWriteError(err), err)
+				c.mu.Lock()
+				cause := cmp.Or(c.cause, err) // a terminal cause reported first stands
+				c.mu.Unlock()
+				c.failPending(cause)
 				return
 			}
 		case <-c.done:
-			c.failPending(errSessionShuttingDown)
+			c.mu.Lock()
+			cause := cmp.Or(c.cause, errSessionShuttingDown)
+			c.mu.Unlock()
+			c.failPending(cause)
 			return
 		}
 	}
@@ -106,8 +115,12 @@ func (c *ctlWriter) run() {
 
 // failPending completes callbacks for frames the writer will never reach. Callers use
 // these callbacks for ordered lifecycle actions; silently abandoning one can strand a
-// shutdown waiter forever.
+// shutdown waiter forever. It first closes the queue to new frames, under the lock that
+// sendThen enqueues under, so no frame can arrive after the drain and be left behind.
 func (c *ctlWriter) failPending(err error) {
+	c.mu.Lock()
+	c.drained = true
+	c.mu.Unlock()
 	for {
 		select {
 		case f := <-c.q:
@@ -132,36 +145,56 @@ func (c *ctlWriter) send(typ byte, connID uint32, payload []byte) {
 // silently skipped.
 func (c *ctlWriter) sendThen(typ byte, connID uint32, payload []byte, then func(error)) {
 	c.mu.Lock()
-	down := c.shutdown
-	c.mu.Unlock()
-	if down {
+	if c.shutdown || c.drained {
+		refused := cmp.Or(c.cause, errSessionShuttingDown)
+		c.mu.Unlock()
 		if then != nil {
-			then(errSessionShuttingDown)
+			then(refused)
 		}
 		return
 	}
 	select {
 	case c.q <- ctlFrame{typ: typ, connID: connID, payload: payload, then: then}:
+		c.mu.Unlock()
 	default:
-		if then != nil {
-			then(ErrControlOverflow)
+		// Claim the overflow under the lock that found the queue full, so this frame,
+		// the session and every later frame are told the same terminal cause.
+		overflow := sessionOverflowError()
+		won := c.claimLocked(overflow)
+		cause := cmp.Or(c.cause, errSessionShuttingDown)
+		c.mu.Unlock()
+		if won {
+			c.fail(overflow)
 		}
-		c.report(sessionOverflowError())
+		if then != nil {
+			then(cause)
+		}
 	}
 }
 
 // report delivers the first terminal cause exactly once, and never after shutdown (where
-// a failing write is our own teardown closing the carrier, not a session failure).
-func (c *ctlWriter) report(err error) {
+// a failing write is our own teardown closing the carrier, not a session failure). The
+// session is told err; frames refused or drained from then on are told cause. Both are
+// chosen in one step, so they always describe the same failure.
+func (c *ctlWriter) report(err, cause error) {
 	c.mu.Lock()
+	won := c.claimLocked(cause)
+	c.mu.Unlock()
+	if won {
+		c.fail(err)
+	}
+}
+
+// claimLocked records cause as the session's terminal failure if none has been claimed
+// and shutdown has not begun. c.mu must be held. It reports whether this call claimed it.
+func (c *ctlWriter) claimLocked(cause error) bool {
 	if c.failed || c.shutdown {
-		c.mu.Unlock()
-		return
+		return false
 	}
 	c.failed = true
 	c.shutdown = true
-	c.mu.Unlock()
-	c.fail(err)
+	c.cause = cause
+	return true
 }
 
 // stop shuts the writer down. It does not wait for queued frames: teardown must not
