@@ -428,3 +428,38 @@ func TestControlOverflowIsTheCause(t *testing.T) {
 	}
 	c.stop()
 }
+
+// releaseAfter blocks its first write until released, then fails it; later writes fail
+// at once.
+type releaseAfter struct{ release chan struct{} }
+
+func (w releaseAfter) Write([]byte) (int, error) {
+	<-w.release
+	return 0, io.ErrClosedPipe
+}
+
+// TestControlFailureCauseIsConsistent: a write failure and a queue overflow can race to
+// end the session. Whichever is reported, a frame refused afterwards must be told the
+// same failure.
+func TestControlFailureCauseIsConsistent(t *testing.T) {
+	for range 500 {
+		w := releaseAfter{release: make(chan struct{})}
+		failed := make(chan error, 1)
+		c := newCtlWriter(newChanWriter(w), func(err error) { failed <- err })
+		go func() {
+			for range ctlQueueDepth + 2 {
+				c.send(frameReset, 1, nil)
+			}
+		}()
+		go close(w.release) // the blocked write fails at some point during the flood
+		reported := <-failed
+		c.wait()
+		refused := make(chan error, 1)
+		c.sendThen(frameSessionClosed, controlConnID, nil, func(err error) { refused <- err })
+		told := <-refused
+		if errors.Is(reported, ErrControlOverflow) != errors.Is(told, ErrControlOverflow) {
+			t.Fatalf("session told %v, but a refused frame told %v", reported, told)
+		}
+		c.stop()
+	}
+}

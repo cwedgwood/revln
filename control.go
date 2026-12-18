@@ -38,7 +38,7 @@ type ctlWriter struct {
 	shutdown bool // stop accepting work; a late write error is our own teardown
 	failed   bool
 	drained  bool  // the writer has stopped taking frames; nothing more may be queued
-	cause    error // why the writer stopped taking frames, once something has; set once
+	cause    error // why the session failed, set once with failed; refused frames are told it
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -96,21 +96,18 @@ func (c *ctlWriter) run() {
 				f.then(err)
 			}
 			if err != nil {
-				// Record the cause before anything else learns the writer has stopped, so
-				// the session's first recorded failure is this one, and a frame refused
-				// from now on is told why.
+				c.report(sessionCarrierWriteError(err), err)
 				c.mu.Lock()
-				if c.cause == nil { // an earlier overflow stays the cause
-					c.cause = err
-				}
-				cause := c.cause
+				cause := cmp.Or(c.cause, err) // a terminal cause reported first stands
 				c.mu.Unlock()
-				c.report(sessionCarrierWriteError(err))
 				c.failPending(cause)
 				return
 			}
 		case <-c.done:
-			c.failPending(errSessionShuttingDown)
+			c.mu.Lock()
+			cause := cmp.Or(c.cause, errSessionShuttingDown)
+			c.mu.Unlock()
+			c.failPending(cause)
 			return
 		}
 	}
@@ -164,13 +161,15 @@ func (c *ctlWriter) sendThen(typ byte, connID uint32, payload []byte, then func(
 		if then != nil {
 			then(ErrControlOverflow)
 		}
-		c.report(sessionOverflowError())
+		c.report(sessionOverflowError(), sessionOverflowError())
 	}
 }
 
 // report delivers the first terminal cause exactly once, and never after shutdown (where
-// a failing write is our own teardown closing the carrier, not a session failure).
-func (c *ctlWriter) report(err error) {
+// a failing write is our own teardown closing the carrier, not a session failure). The
+// session is told err; frames refused or drained from then on are told cause. Both are
+// chosen in one step, so they always describe the same failure.
+func (c *ctlWriter) report(err, cause error) {
 	c.mu.Lock()
 	if c.failed || c.shutdown {
 		c.mu.Unlock()
@@ -178,9 +177,7 @@ func (c *ctlWriter) report(err error) {
 	}
 	c.failed = true
 	c.shutdown = true
-	if c.cause == nil {
-		c.cause = err // so a frame refused from now on is told why
-	}
+	c.cause = cause
 	c.mu.Unlock()
 	c.fail(err)
 }
