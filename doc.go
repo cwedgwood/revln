@@ -178,6 +178,11 @@
 // restoring a zero deadline. A byte-stream type without deadline support (a bare
 // ssh.Channel, say) needs a net.Conn adapter that really implements them.
 //
+// The carrier is a byte stream: revln promises nothing about the size or boundaries of its
+// Writes, and an adapter may split or combine bytes in order. Bytes a Write has accepted
+// must be forwarded without revln writing again, flushing or closing, and Close must
+// unblock any Read or Write in progress, as [net.Conn] specifies.
+//
 // An expired deadline should fail blocked I/O with an error matching
 // os.ErrDeadlineExceeded, as [net.Conn] specifies. Teardown does not depend on it: revln
 // recognises the failures its own teardown causes by when they happen, not by their

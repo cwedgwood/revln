@@ -125,6 +125,24 @@ The carrier is any already-connected `net.Conn` that is ordered, reliable and 8-
 clean — a TCP conn, a `*tls.Conn`, an in-memory `net.Pipe`, a hijacked HTTP connection,
 or your own adapter over such a stream.
 
+revln treats the carrier as a byte stream. It makes no promise about the size, number or
+boundaries of its `Write` calls, and they may change between releases; an adapter or
+relay may split or combine bytes as long as their order is kept.
+
+Written bytes must keep moving. Once `Write` has accepted bytes, the carrier must forward
+them towards the peer without revln having to write again, flush or close: many of
+revln's frames are answers the peer is waiting for, so a carrier that holds bytes until a
+later `Write` stalls the session. Ordinary backpressure is fine, and a successful `Write`
+need not mean the peer has received the bytes.
+
+`Close` must unblock any `Read` or `Write` in progress and be safe to call while they
+run, as `net.Conn` specifies; `revln.Listen` relies on it to end a session. An adapter
+over a transport whose own close does not do this must provide it.
+
+A carrier that queues a lot of unsent data adds latency to every relayed connection:
+revln cannot reorder bytes it has already handed over, so a small request written after a
+bulk transfer waits behind everything queued below revln.
+
 It must implement **functional deadlines**. `SetDeadline` is how both sides release
 goroutines blocked in a carrier read or write when a handshake is cancelled, a TTL
 expires, or a session tears down; a carrier that ignores or rejects deadlines would turn
