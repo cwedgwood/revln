@@ -80,6 +80,9 @@ frame = | type:1 | connID:4 (big-endian) | length:4 (big-endian) | payload:lengt
 
 - `length` **MUST NOT** exceed `1048576` (1 MiB, `maxFrame`). A receiver **MUST** reject
   a larger declared length **before** allocating.
+- A sender **SHOULD** keep `Data` payloads well below that limit: a frame holds the shared
+  carrier until it is written, so large frames delay every other connection on a slow
+  carrier. This implementation sends at most 32 KiB per `Data` frame.
 - `connID` `0` is **RESERVED** for session control. It **MUST NOT** carry application
   bytes.
 - Data connections use `connID >= 1`. The box assigns them, and they are **CONCURRENTLY
