@@ -139,14 +139,14 @@ need not mean the peer has received the bytes.
 run, as `net.Conn` specifies; `revln.Listen` relies on it to end a session. An adapter
 over a transport whose own close does not do this must provide it.
 
-A carrier that queues a lot of unsent data adds latency to every relayed connection:
-revln cannot reorder bytes it has already handed over, so a small request written after a
-bulk transfer waits behind everything queued below revln.
+A large queue of unsent bytes can delay later traffic from any relayed connection sharing
+that direction: revln cannot reorder bytes it has already handed over, so a small request
+written after a bulk transfer waits behind everything queued below revln.
 
-It must implement **functional deadlines**. `SetDeadline` is how both sides release
-goroutines blocked in a carrier read or write when a handshake is cancelled, a TTL
-expires, or a session tears down; a carrier that ignores or rejects deadlines would turn
-those into permanent hangs. The requirement is therefore checked during setup, not
+The carrier must implement **functional deadlines**. Both sides use `SetDeadline` to
+release a carrier read or write blocked during a cancelled or timed-out handshake, and
+`Serve` also uses deadlines to end a session, including on TTL expiry; a carrier that
+ignores or rejects deadlines would turn those into permanent hangs. The requirement is therefore checked during setup, not
 discovered during teardown:
 
 - `revln.Listen` installs a handshake deadline first. If the carrier rejects it, Listen

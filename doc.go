@@ -169,9 +169,9 @@
 // or an in-memory [net.Pipe]: whatever your deployment already trusts.
 //
 // One requirement is HARD: the carrier must implement FUNCTIONAL DEADLINES. Both sides
-// release goroutines blocked in a carrier read or write by expiring a deadline — that is
-// how a cancelled handshake, an expired TTL and an ordinary teardown all complete — so a
-// carrier that ignores or rejects SetDeadline would hang instead. Both [Listen] and
+// expire a deadline to release a carrier read or write blocked in a cancelled handshake,
+// and Serve does the same to end a session, so a carrier that ignores or rejects
+// SetDeadline would hang instead. Both [Listen] and
 // [Server.Serve] install a deadline during setup and fail fast with [ErrNoDeadlines] if
 // the carrier refuses, rather than discovering it during teardown. Listen owns its
 // carrier and closes it in that case; Serve does not own its carrier and leaves it open,
