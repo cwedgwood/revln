@@ -146,8 +146,8 @@ written after a bulk transfer waits behind everything queued below revln.
 The carrier must implement **functional deadlines**. Both sides use `SetDeadline` to
 release a carrier read or write blocked during a cancelled or timed-out handshake, and
 `Serve` also uses deadlines to end a session, including on TTL expiry; a carrier that
-ignores or rejects deadlines would turn those into permanent hangs. The requirement is therefore checked during setup, not
-discovered during teardown:
+ignores or rejects deadlines would turn those into permanent hangs. The requirement is
+therefore checked during setup, not discovered during teardown:
 
 - `revln.Listen` installs a handshake deadline first. If the carrier rejects it, Listen
   closes the carrier (it owns it) and returns an error matching `revln.ErrNoDeadlines`.
