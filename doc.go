@@ -178,6 +178,12 @@
 // restoring a zero deadline. A byte-stream type without deadline support (a bare
 // ssh.Channel, say) needs a net.Conn adapter that really implements them.
 //
+// Listen and Serve write to the carrier in whole units: each Write carries the preamble
+// or one or more complete frames, and none is larger than 32,777 bytes. A carrier that
+// maps each Write to a message of its own, such as a WebSocket adapter, keeps frames
+// whole by not splitting Writes. Correctness does not depend on it: the carrier is read
+// as a byte stream.
+//
 // An expired deadline should fail blocked I/O with an error matching
 // os.ErrDeadlineExceeded, as [net.Conn] specifies. Teardown does not depend on it: revln
 // recognises the failures its own teardown causes by when they happen, not by their

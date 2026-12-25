@@ -80,6 +80,11 @@ const maxFrame = 1 << 20 // 1 MiB
 // frames waiting for all of it on a slow carrier. Peers may still send up to maxFrame.
 const maxDataFrame = 32 << 10
 
+// maxCarrierWrite is the largest single Write that Listen and Serve make to a carrier: a
+// full Data frame. Every other frame is far smaller. README and the package doc promise
+// this bound to carrier authors, so changing it changes a documented guarantee.
+const maxCarrierWrite = frameHdrLen + maxDataFrame
+
 const (
 	mib                 = 1 << 20
 	maxSendQueue        = mib

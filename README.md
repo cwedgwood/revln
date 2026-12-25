@@ -144,6 +144,18 @@ A type that wraps a byte stream without deadline support (for example a bare
 `ssh.Channel`) is not a carrier as-is; wrap it in a `net.Conn` adapter that implements
 `SetDeadline`, `SetReadDeadline` and `SetWriteDeadline` for real.
 
+### How revln writes to the carrier
+
+`Listen` and `Server.Serve` write to the carrier in whole units: each `Write` carries
+either the 8-byte preamble or one or more complete frames, never part of a frame, and no
+single `Write` is larger than 32,777 bytes (a full `Data` frame: a 9-byte header and 32 KiB
+of payload). A carrier that turns each `Write` into a message or record of its own, such
+as a WebSocket or TLS adapter, therefore keeps frames whole simply by passing each `Write`
+through unsplit. It needs no knowledge of the frame format, and a message limit of at
+least 32,777 bytes means no frame is ever split. Correctness never depends on this:
+revln reads the carrier as a byte stream, so frames split or merged along the way are
+reassembled.
+
 When a deadline expires, a blocked `Read` or `Write` should fail with an error matching
 `os.ErrDeadlineExceeded`, as `net.Conn` specifies. revln recognises the failures its own
 teardown causes by when they happen, not by their error, so sessions still end cleanly
