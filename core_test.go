@@ -111,6 +111,21 @@ func TestEachFrameIsOneWrite(t *testing.T) {
 	}
 }
 
+// TestFrameBufferIsReused: a full Data frame, the common case in a bulk transfer, is
+// assembled in the writer's kept buffer rather than a fresh allocation every time.
+func TestFrameBufferIsReused(t *testing.T) {
+	cw := newChanWriter(io.Discard)
+	payload := make([]byte, maxDataFrame)
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := cw.writeFrame(frameData, 1, payload); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("%.0f allocations per full Data frame, want none once the buffer is kept", allocs)
+	}
+}
+
 func TestWriteDataChunks(t *testing.T) {
 	var buf bytes.Buffer
 	cw := newChanWriter(&buf)

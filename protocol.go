@@ -379,7 +379,11 @@ func (cw *chanWriter) writeFrame(typ byte, connID uint32, payload []byte) error 
 	cw.mu.Lock()
 	defer cw.mu.Unlock()
 
-	frame := append(cw.buf[:0], typ)
+	frame := cw.buf[:0]
+	if need := frameHdrLen + len(payload); cap(frame) < need {
+		frame = make([]byte, 0, need) // exactly: append's growth would overshoot the cap below
+	}
+	frame = append(frame, typ)
 	frame = binary.BigEndian.AppendUint32(frame, connID)
 	frame = binary.BigEndian.AppendUint32(frame, uint32(len(payload)))
 	frame = append(frame, payload...)
