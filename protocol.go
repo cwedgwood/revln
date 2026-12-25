@@ -357,9 +357,14 @@ func takeString16(b []byte, max int) (s string, rest []byte, err error) {
 // serialization. Write deadlines are NOT handled here: they live in each conn's bounded
 // outbound queue so a deadline bounds the enqueue and never corrupts the shared framing;
 // teardown unblocks a stuck writer by setting a write deadline on the carrier directly.
+//
+// Each frame reaches the carrier in a single Write. Carriers that wrap every Write in a
+// unit of their own, such as a WebSocket message or a TLS record, then carry one frame
+// per unit rather than a header and its payload separately.
 type chanWriter struct {
-	w  io.Writer
-	mu sync.Mutex
+	w   io.Writer
+	mu  sync.Mutex
+	buf []byte // the frame being written; reused across frames, guarded by mu
 }
 
 func newChanWriter(w io.Writer) *chanWriter {
@@ -371,23 +376,20 @@ func (cw *chanWriter) writeFrame(typ byte, connID uint32, payload []byte) error 
 	if len(payload) > maxFrame {
 		return fmt.Errorf("revln: frame payload %d exceeds max %d", len(payload), maxFrame)
 	}
-	var hdr [frameHdrLen]byte
-	hdr[0] = typ
-	binary.BigEndian.PutUint32(hdr[1:5], connID)
-	binary.BigEndian.PutUint32(hdr[5:9], uint32(len(payload)))
-
 	cw.mu.Lock()
 	defer cw.mu.Unlock()
 
-	if _, err := cw.w.Write(hdr[:]); err != nil {
-		return err
+	frame := append(cw.buf[:0], typ)
+	frame = binary.BigEndian.AppendUint32(frame, connID)
+	frame = binary.BigEndian.AppendUint32(frame, uint32(len(payload)))
+	frame = append(frame, payload...)
+	// Keep the buffer for the next frame, unless an unusually large frame grew it: a
+	// session must not pin a full maxFrame for the rest of its life.
+	if cap(frame) <= frameHdrLen+maxDataFrame {
+		cw.buf = frame
 	}
-	if len(payload) > 0 {
-		if _, err := cw.w.Write(payload); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err := cw.w.Write(frame)
+	return err
 }
 
 // writeData sends bytes for connID as one or more DATA frames, each <= maxDataFrame. It
