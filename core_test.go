@@ -60,6 +60,72 @@ func TestWriteFrameRejectsOversize(t *testing.T) {
 	}
 }
 
+// writeRecorder records each Write separately, as a carrier that wraps every Write in a
+// message or record of its own would see them.
+type writeRecorder struct{ writes [][]byte }
+
+func (w *writeRecorder) Write(p []byte) (int, error) {
+	w.writes = append(w.writes, bytes.Clone(p))
+	return len(p), nil
+}
+
+// TestEachFrameIsOneWrite: a frame reaches the carrier in a single Write, header and
+// payload together, so a carrier that turns each Write into a message carries whole
+// frames.
+func TestEachFrameIsOneWrite(t *testing.T) {
+	rec := &writeRecorder{}
+	cw := newChanWriter(rec)
+	src := make([]byte, 2*maxDataFrame+123)
+	rand.Read(src)
+	if _, err := cw.writeData(7, src); err != nil {
+		t.Fatal(err)
+	}
+	if err := cw.writeFrame(frameFin, 7, nil); err != nil {
+		t.Fatal(err)
+	}
+	big := make([]byte, maxFrame) // larger than any Data frame we send
+	if err := cw.writeFrame(frameData, 8, big); err != nil {
+		t.Fatal(err)
+	}
+	if err := cw.writeFrame(frameWindowUpdate, 7, []byte{0, 0, 0, 1}); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.writes) != 6 {
+		t.Fatalf("%d writes for 6 frames", len(rec.writes))
+	}
+	var got []byte
+	for i, w := range rec.writes {
+		typ, id, payload, err := readFrame(bytes.NewReader(w))
+		if err != nil || frameHdrLen+len(payload) != len(w) {
+			t.Fatalf("write %d (%d bytes) is not exactly one frame: %v", i, len(w), err)
+		}
+		if typ == frameData && id == 7 {
+			got = append(got, payload...)
+		}
+	}
+	if !bytes.Equal(got, src) {
+		t.Fatal("Data frames do not reassemble to what was written")
+	}
+	if cap(cw.buf) > frameHdrLen+maxDataFrame {
+		t.Fatalf("writer kept a %d-byte buffer after a large frame", cap(cw.buf))
+	}
+}
+
+// TestFrameBufferIsReused: a full Data frame, the common case in a bulk transfer, is
+// assembled in the writer's kept buffer rather than a fresh allocation every time.
+func TestFrameBufferIsReused(t *testing.T) {
+	cw := newChanWriter(io.Discard)
+	payload := make([]byte, maxDataFrame)
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := cw.writeFrame(frameData, 1, payload); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("%.0f allocations per full Data frame, want none once the buffer is kept", allocs)
+	}
+}
+
 func TestWriteDataChunks(t *testing.T) {
 	var buf bytes.Buffer
 	cw := newChanWriter(&buf)

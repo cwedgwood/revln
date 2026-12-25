@@ -151,9 +151,12 @@ func TestPeerResetReapsBoxWriter(t *testing.T) {
 	c, br := r.accept1(t)
 
 	// The box writer goroutine must exist while the conn is live (sanity: otherwise the
-	// test could pass vacuously).
-	if !goroutineParkedIn(writerFrame) {
-		t.Fatalf("expected a box writer goroutine for the live conn")
+	// test could pass vacuously). The box starts it just after sending Accept, so the
+	// consumer can see the conn a moment before the goroutine exists.
+	for wait := time.Now().Add(3 * time.Second); !goroutineParkedIn(writerFrame); time.Sleep(time.Millisecond) {
+		if time.Now().After(wait) {
+			t.Fatalf("expected a box writer goroutine for the live conn")
+		}
 	}
 
 	// RST the box-side peer with NO consumer->box data queued: the writer has nothing to
