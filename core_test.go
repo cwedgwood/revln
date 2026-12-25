@@ -63,13 +63,13 @@ func TestWriteFrameRejectsOversize(t *testing.T) {
 func TestWriteDataChunks(t *testing.T) {
 	var buf bytes.Buffer
 	cw := newChanWriter(&buf)
-	total := maxFrame*2 + 123
+	total := maxDataFrame*2 + 123
 	src := make([]byte, total)
 	rand.Read(src)
 	if n, err := cw.writeData(7, src); err != nil || n != total {
 		t.Fatalf("writeData: n=%d err=%v (want n=%d)", n, err, total)
 	}
-	// Expect ceil(total/maxFrame)=3 frames, reassembling to src.
+	// Expect ceil(total/maxDataFrame)=3 frames, reassembling to src.
 	var got []byte
 	frames := 0
 	for buf.Len() > 0 {
@@ -80,8 +80,8 @@ func TestWriteDataChunks(t *testing.T) {
 		if typ != frameData || id != 7 {
 			t.Fatalf("unexpected frame typ=%d id=%d", typ, id)
 		}
-		if len(p) > maxFrame {
-			t.Fatalf("chunk %d exceeds maxFrame", len(p))
+		if len(p) > maxDataFrame {
+			t.Fatalf("chunk %d exceeds maxDataFrame", len(p))
 		}
 		got = append(got, p...)
 		frames++

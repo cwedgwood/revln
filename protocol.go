@@ -75,6 +75,11 @@ const controlConnID uint32 = 0
 // boundary as anything but a normal short read.
 const maxFrame = 1 << 20 // 1 MiB
 
+// maxDataFrame bounds the Data frames we send. A frame holds the shared carrier until it is
+// written, so a full maxFrame from one connection would keep every other connection's
+// frames waiting for all of it on a slow carrier. Peers may still send up to maxFrame.
+const maxDataFrame = 32 << 10
+
 const (
 	mib                 = 1 << 20
 	maxSendQueue        = mib
@@ -385,13 +390,13 @@ func (cw *chanWriter) writeFrame(typ byte, connID uint32, payload []byte) error 
 	return nil
 }
 
-// writeData sends bytes for connID as one or more DATA frames, each <= maxFrame. It
+// writeData sends bytes for connID as one or more DATA frames, each <= maxDataFrame. It
 // returns the number of payload bytes actually committed to the wire before any error,
 // so a caller can honor the net.Conn contract (Write returns bytes written).
 func (cw *chanWriter) writeData(connID uint32, b []byte) (int, error) {
 	committed := 0
 	for len(b) > 0 {
-		n := min(len(b), maxFrame)
+		n := min(len(b), maxDataFrame)
 		if err := cw.writeFrame(frameData, connID, b[:n]); err != nil {
 			return committed, err
 		}

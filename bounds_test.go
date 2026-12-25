@@ -269,15 +269,15 @@ func (w *failAfter) Write(p []byte) (int, error) {
 // TestWriteDataPartialCount: after a mid-stream failure, writeData reports the bytes
 // actually committed (net.Conn contract) — not zero.
 func TestWriteDataPartialCount(t *testing.T) {
-	fw := &failAfter{limit: frameHdrLen + maxFrame} // exactly one full frame fits
+	fw := &failAfter{limit: frameHdrLen + maxDataFrame} // exactly one full frame fits
 	cw := newChanWriter(fw)
-	src := make([]byte, maxFrame*2) // two frames
+	src := make([]byte, maxDataFrame*2) // two frames
 	n, err := cw.writeData(1, src)
 	if err == nil {
 		t.Fatal("expected writeData to fail on the second frame")
 	}
-	if n != maxFrame {
-		t.Fatalf("committed count = %d, want %d (one frame)", n, maxFrame)
+	if n != maxDataFrame {
+		t.Fatalf("committed count = %d, want %d (one frame)", n, maxDataFrame)
 	}
 }
 
